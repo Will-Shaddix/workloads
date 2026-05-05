@@ -11,6 +11,7 @@
 #include "omb_pt2pt_buffers.h"
 #include "omb_pt2pt_execution.h"
 #include "omb_pt2pt_multi.h"
+#include "../../../../../annotate/include/annotate.h"
 
 static void print_metrics_for_message_size(omb_env_t *ctx)
 {

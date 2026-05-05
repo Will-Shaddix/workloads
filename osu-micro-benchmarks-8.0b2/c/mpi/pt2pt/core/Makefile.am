@@ -8,7 +8,8 @@ libomb_pt2pt_runtime_la_SOURCES = \
   $(srcdir)/omb_pt2pt_execution.c \
   $(srcdir)/omb_pt2pt_multi.c \
   $(srcdir)/omb_bw_fan_util.c \
+  $(srcdir)/../../../../../annotate/annotate.c \
   $(UTILITIES)
 
 libomb_pt2pt_runtime_la_LINK = $(LIBTOOL) --mode=link $(CCLD) -o $@ \
-  $(libomb_pt2pt_runtime_la_OBJECTS) $(libomb_pt2pt_runtime_la_LDFLAGS)
+  $(libomb_pt2pt_runtime_la_OBJECTS) $(AM_LDFLAGS) $(libomb_pt2pt_runtime_la_LDFLAGS)

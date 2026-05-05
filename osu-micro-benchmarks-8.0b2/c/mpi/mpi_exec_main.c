@@ -9,6 +9,7 @@
  */
 
 #include "omb_general_util.h"
+#include "../../../annotate/include/annotate.h"
 
 /* The entry symbol to invoke is provided per-target via -DOMB_ENTRY_SYM=... */
 #ifndef OMB_ENTRY_SYM
@@ -24,8 +25,13 @@ int main(int argc, char *argv[])
     int rc;
 
     omb_env_init(&ctx, &argc, &argv, OMB_OWNS_RESOURCES);
+    annotate_init_();
+    roi_begin_();
+    annotate_synchronize_(0);
     rc = OMB_ENTRY_SYM(&ctx);
+    roi_end_();
     omb_mpi_finalize(ctx.omb_init);
+    annotate_term_();
     if (!ctx.rank && EXIT_SUCCESS != rc && OMB_ERR_BAD_USAGE != rc) {
         fprintf(stderr, "%s exited with %d: %s\n", OMB_NAME, rc,
                 omb_strerror(rc));
