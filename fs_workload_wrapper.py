@@ -15,8 +15,8 @@ from m5.util import inform, warn
 
 from gem5.components.boards.abstract_board import AbstractBoard
 
-from gem5.components.processors.multi_fidelity_processor import (
-    MultiFidelityProcessor as SwitchableProcessor,
+from gem5.components.processors.switchable_processor import (
+    SwitchableProcessor as SwitchableProcessor,
 )
 from gem5.simulate.exit_event import ExitEvent
 from gem5.simulate.exit_event_generators import SimStep
@@ -24,7 +24,9 @@ from gem5.simulate.exit_event_generators import SimStep
 
 _mpirun_command_template = (
     "mpirun -np {num_processes} "
-    "-mca coll basic,self,libnbc -mca btl self,vader --noprefix {workload_cmd}"
+    "-mca coll basic,self,libnbc -mca btl self,vader "
+    "--mca btl_vader_backing_directory /mnt/pmem/ompi-shm "
+    "--noprefix {workload_cmd}"
 )
 
 
@@ -32,9 +34,9 @@ def get_outdir():
     return Path(m5_options.outdir)
 
 
-def copy_file(file_name: str, src_dir: Path, dst_dir: Path):
-    src_path = src_dir / file_name
-    dst_path = dst_dir / file_name
+def copy_file(file_name: str, src_dir: Union[Path, str], dst_dir: Union[Path, str]):
+    src_path = Path(src_dir) / file_name
+    dst_path = Path(dst_dir) / file_name
     if src_path.exists():
         dst_path.write_text(src_path.read_text())
 
@@ -131,7 +133,7 @@ class ExitEventHandlerWrapper:
         self._num_regions_skipped = 0
         self._reacted_yet = restore_checkpoint
         self._take_checkpoint = take_checkpoint
-        self._checkpoint_path = checkpoint_path
+        self._checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
 
     def _validate_options(self, board: AbstractBoard):
         if self._take_checkpoint:
@@ -188,7 +190,7 @@ class ExitEventHandlerWrapper:
         def handle_work_begin(board):
             processor = board.get_processor()
             can_switch = isinstance(processor, SwitchableProcessor)
-            assert can_switch != self._take_checkpoint
+            # assert can_switch != self._take_checkpoint
             while self._num_regions_skipped < self._num_regions_to_skip:
                 inform("Received a work_begin.")
                 inform(
@@ -214,6 +216,16 @@ class ExitEventHandlerWrapper:
                     get_outdir(),
                     self._checkpoint_path,
                 )
+                # WILLADDED
+                # Core MPI Library
+                copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
+
+                # Open Run-Time Environment
+                copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
+
+                # Open Portability Abstraction Layer
+                copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
+                # DEDDALLIW
                 self._reacted_yet = True
                 inform(
                     "Set `_reacted_yet` to True although "
@@ -223,12 +235,12 @@ class ExitEventHandlerWrapper:
             if can_switch:
                 processor.switch()
                 inform("Switched to the next processor.")
-                self._reacted_yet = True
-                yield (
-                    SimStep.REMAINING_TIME
-                    if not self._sample_stats
-                    else self._sample_period
-                )
+            self._reacted_yet = True
+            yield (
+                SimStep.REMAINING_TIME
+                if not self._sample_stats
+                else self._sample_period
+            )
             raise RuntimeError("Did not expect a work_begin.")
 
         def handle_work_end():
@@ -293,7 +305,7 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                     inform("Continuing simulation past after_boot.sh.")
                 else:
                     warn("Received an unexpected exit.")
-                    yield SimStep.Stop
+                    yield SimStep.STOP
                 yield SimStep.REMAINING_TIME
 
         def handle_max_tick():
@@ -316,7 +328,7 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
         def handle_work_begin(board):
             processor = board.get_processor()
             can_switch = isinstance(processor, SwitchableProcessor)
-            assert can_switch != self._take_checkpoint
+            # assert can_switch != self._take_checkpoint
             assert processor.get_num_cores() >= self._num_processes
 
             num_work_begin_received = 0
@@ -360,6 +372,17 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                             get_outdir(),
                             self._checkpoint_path,
                         )
+                        # WILLADDED
+                        # Core MPI Library
+                        copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
+
+                        # Open Run-Time Environment
+                        copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
+
+                        # Open Portability Abstraction Layer
+                        copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
+                        # DEDDALLIW
+                        
                         self._reacted_yet = True
                         inform(
                             "Set `_reacted_yet` to True although "
@@ -369,21 +392,19 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                     if can_switch:
                         processor.switch()
                         inform("Switched to the next processor.")
-                        self._reacted_yet = True
-                        self._mss_flag += 1
-                        board.setMSSFlag(self._mss_flag)
-                        yield (
-                            SimStep.REMAINING_TIME
-                            if not self._sample_stats
-                            else self._sample_period
-                        )
+                    self._reacted_yet = True
+                    self._mss_flag += 1
+                    board.setMSSFlag(self._mss_flag)
+                    yield (
+                        SimStep.REMAINING_TIME
+                        if not self._sample_stats
+                        else self._sample_period
+                    )
                 else:
                     yield SimStep.REMAINING_TIME
-            raise RuntimeError(
-                "Did not expect a work_begin. "
-                f"Have already received {num_work_begin_received} "
-                "from the desired region."
-            )
+            while True:
+                inform("Received an extra work_begin. Ignoring.")
+                yield SimStep.REMAINING_TIME
 
         def handle_work_end(board):
             processor = board.get_processor()
@@ -465,16 +486,53 @@ class FSWorkloadWrapper:
     def generate_cmdline(self):
         return (
             "#! /bin/bash\n\n"
+            "# WILLADDED\n"
+            'PASS="12345"\n'
+            'NEW_HOSTNAME="gem5-node"\n'
+            "echo $PASS | sudo -S hostname $NEW_HOSTNAME\n"
+            "# 1. Map the hostname to avoid sudo/MPI resolution hangs\n"
+            'echo "127.0.0.1 localhost $NEW_HOSTNAME" | echo $PASS | sudo -S tee /etc/hosts > /dev/null\n'
+            "# 2. Force the loopback interface up\n"
+            "echo $PASS | sudo -S ip link set lo up\n"
+            "# 3. Check if any other interfaces exist (eth0, etc.)\n"
+            "ip link show\n"
+            "# Build fsdax device\n"
+            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax || true'\n"
+            "# Verify DAX flag (reading usually doesn't require root)\n"
+            "echo 12345 | sudo -S sh -c 'ls -l /sys/block/pmem0/queue/dax || true'\n"
+            "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkfs.ext4 -F /dev/pmem0 || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem || true'\n"
+            "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem/ompi-shm || true'\n"
+            "echo 12345 | sudo -S sh -c 'chown gem5:gem5 /mnt/pmem/ompi-shm || true'\n"
+            "echo 12345 | sudo -S sh -c 'chmod 777 /mnt/pmem/ompi-shm || true'\n"
+            "# DEDDALLIW\n"
             "# Disabling ASLR.\n"
             'echo "12345" | sudo -S sysctl -w kernel.randomize_va_space=0\n\n'
+            'echo "12345" | sudo -S cat /sys/devices/system/node/node*/distance\n'
+            'echo "12345" | sudo -S numactl --hardware\n'
+            'which mpicc\n'
+            'which mpirun\n'
             "# Waiting for 10 minutes to make sure all services have started.\n"
             "# This will reduce interference with the workload.\n"
             'echo "Waiting for 120 seconds for services to start."\n'
             "sleep 120\n"
             'echo "Wait is over."\n\n'
             "# Changing directory to the right cwd.\n"
+            "# WILLADDED\n"
+            # "cd workloads/annotate\n"
+            # "make native\n"
+            # "cd ../..\n"
+            # f"cd {self._cwd}\n\n"
+            # "make native\n"
+            # "ls\n\n"
+            # "cd ../../\n"
+            "# DEDDALLIW\n"
             f"cd {self._cwd}\n\n"
             "# Dumping the object file to a text file.\n"
+            'echo "[guest] Dumping the object file to process_info.txt..."\n'
             'echo "objdump" >> process_info.txt\n'
             f"objdump -S {self._binary_name} >> process_info.txt\n\n"
             "# Creating the directory for mmap_done.\n"
@@ -513,6 +571,7 @@ class FSWorkloadWrapper:
             "# Writing 1 to the mmap_done.txt file to indicate that mmap is done.\n"
             "echo 1 > $MMAP_DONE_PATH\n"
             "# Waiting for the workload to finish.\n"
+            'echo "End of script"\n'
             "wait\n"
         )
 
@@ -1370,3 +1429,130 @@ class StreamWrapper(SimpleVectorWrapper):
             "processing-mode": self._processing_mode,
             "array-size": self._array_size,
         }
+
+class MPINPBHardwareBufferWrapper(MPINPBWrapper):
+    def __init__(self, num_processes: int, workload: str, size: str, segment_size_mb: int = 16):
+        super().__init__(num_processes=num_processes, workload=workload, size=size)
+        self._segment_size_mb = segment_size_mb
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--num-processes", type=int, required=True)
+        parser.add_argument("--workload", type=str, required=True)
+        parser.add_argument("--size", type=str, required=True)
+        parser.add_argument("--segment-size-mb", type=int, default=16)
+
+        parsed_args = parser.parse_args(args)
+        return [
+            parsed_args.num_processes,
+            parsed_args.workload,
+            parsed_args.size,
+            parsed_args.segment_size_mb,
+        ]
+
+    def _generate_cmdline(self):
+        workload_cmd = f"./{self._binary_name}"
+        segment_size_bytes = self._segment_size_mb * 1024 * 1024
+        return (
+            f'mpirun -np {self._num_processes} --allow-run-as-root --noprefix --bind-to core '
+            "--mca btl cxlbuf,self "
+            "--mca pml ob1 "
+            f"--mca btl_cxlbuf_cxl_device_path /mnt/pmem/ompi-shm "
+            f"--mca btl_cxlbuf_segment_size {segment_size_bytes} "
+            f"--mca btl_cxlbuf_max_send_size 4000 "
+            f"--mca btl_cxlbuf_eager_limit 4000 "
+            f"--mca btl_cxlbuf_rndv_eager_limit 4000 "
+            "--mca shmem mmap "
+            f"{workload_cmd}"
+        )
+
+    def generate_cmdline(self):
+        return (
+            "#! /bin/bash\n\n"
+            "# WILLADDED\n"
+            'PASS="12345"\n'
+            'NEW_HOSTNAME="gem5-node"\n'
+            "echo $PASS | sudo -S hostname $NEW_HOSTNAME\n"
+            "# 1. Map the hostname to avoid sudo/MPI resolution hangs\n"
+            'echo "127.0.0.1 localhost $NEW_HOSTNAME" | echo $PASS | sudo -S tee /etc/hosts > /dev/null\n'
+            "# 2. Force the loopback interface up\n"
+            "echo $PASS | sudo -S ip link set lo up\n"
+            "# 3. Check if any other interfaces exist (eth0, etc.)\n"
+            "ip link show\n"
+            "# Build fsdax device\n"
+            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax'\n"
+            "# Verify DAX flag (reading usually doesn't require root)\n"
+            "echo 12345 | sudo -S sh -c 'ls -l /sys/block/pmem0/queue/dax || true'\n"
+            "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
+            "# \n"
+            "echo 12345 | sudo -S sh -c 'mkfs.ext4 -F /dev/pmem0'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem'\n"
+            "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem/ompi-shm'\n"
+            "echo 12345 | sudo -S sh -c 'chown gem5:gem5 /mnt/pmem/ompi-shm'\n"
+            "echo 12345 | sudo -S sh -c 'chmod 777 /mnt/pmem/ompi-shm'\n"
+            "echo 'running ls of /mnt/pmem/'\n"
+            "echo 12345 | sudo -S sh -c 'ls -la /mnt/pmem/'\n"
+            "# DEDDALLIW\n"
+            "# Disabling ASLR.\n"
+            'echo "12345" | sudo -S sysctl -w kernel.randomize_va_space=0\n\n'
+            "# Waiting for 10 minutes to make sure all services have started.\n"
+            "# This will reduce interference with the workload.\n"
+            'echo "Waiting for 120 seconds for services to start."\n'
+            "sleep 120\n"
+            'echo "Wait is over."\n\n'
+            "# Changing directory to the right cwd.\n"
+            "# WILLADDED\n"
+            'export PATH="/home/gem5/workloads/ompi/build-output/bin:$PATH"\n'
+            'export LD_LIBRARY_PATH="/home/gem5/workloads/ompi/build-output/lib:/home/gem5/workloads/annotate/lib:$LD_LIBRARY_PATH"\n'
+            f"cd {self._cwd}\n\n"
+            "# Dumping the object file to a text file.\n"
+            'echo "[guest] Dumping the object file to process_info.txt..."\n'
+            'echo "objdump" >> process_info.txt\n'
+            f"objdump -S {self._binary_name} >> process_info.txt\n\n"
+            "# Creating the directory for mmap_done.\n"
+            f"mkdir -p {self._cwd}/mmap_done\n"
+            "# Writing 0 to the mmap_done.txt file to indicate that mmap is not done yet.\n"
+            f"echo 0 > {self._cwd}/mmap_done/mmap_done.txt\n\n"
+            "# Exporting MMAP_DONE_PATH.\n"
+            f"export MMAP_DONE_PATH={self._cwd}/mmap_done/mmap_done.txt\n"
+            "# Exporting PID_DUMP_PATH.\n"
+            f"export PID_DUMP_PATH={self._cwd}/pids\n\n"
+            'echo "Copying ompi files to host then checkpointing"\n'
+            "m5 checkpoint \n\n"
+            "# Running the command to launch workload.\n"
+            f"{self._generate_cmdline()} &\n\n"
+            f"# Storing process mmap to host.\n"
+            "# Waiting for the PID_DUMP_PATH to be created.\n"
+            "while true; do\n"
+            "\tif [[ -d $PID_DUMP_PATH ]]; then\n"
+            "\t\tnum_files=$(find $PID_DUMP_PATH -maxdepth 1 -name 'pid_*' | wc -l)\n"
+            f"\t\tif [[ $num_files -eq {self._num_processes} ]]; then\n"
+            "\t\t\tbreak\n"
+            "\t\tfi\n"
+            "\tfi\n"
+            "\tsleep 0.0625\n"
+            "done\n\n"
+            "# Detecting all pids of the workload.\n"
+            "RANK_PIDS=()\n"
+            "for file in $PID_DUMP_PATH/pid_*; do\n"
+            "\tpid=${file##*/pid_}\n"
+            "\tRANK_PIDS+=($pid)\n"
+            "done\n\n"
+            "# Writing of the mmap of each pid to a text file on guest.\n"
+            "for pid in ${RANK_PIDS[@]}; do\n"
+            '\techo "PID: $pid" >> process_info.txt\n'
+            '\techo "12345" | sudo -S cat /proc/$pid/maps >> process_info.txt\n'
+            "done\n"
+            "gem5-bridge --addr=0x10010000 writefile process_info.txt\n\n"
+            "# Writing 1 to the mmap_done.txt file to indicate that mmap is done.\n"
+            "echo 1 > $MMAP_DONE_PATH\n"
+            "# Waiting for the workload to finish.\n"
+            'echo "checking size of files\n'
+            'sleep 15 \n'
+            "ls -la /mnt/pmem/ompi-shm/ \n"
+            'echo "End of script"\n'
+            "wait\n"
+        )
