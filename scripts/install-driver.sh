@@ -45,10 +45,15 @@ if [ -z "$DISTRO_VERSION" ]; then
   exit 1
 fi
 
+
+# if [ "$DISTRO_VERSION" = "22.04" ]; then
+#     mv /home/gem5/5.15.167 /lib/modules/5.15.167
+#     depmod --quick -a 5.15.167
+#     update-initramfs -u -k 5.15.167
 if [ "$DISTRO_VERSION" = "22.04" ]; then
-    mv /home/gem5/5.15.167 /lib/modules/5.15.167
-    depmod --quick -a 5.15.167
-    update-initramfs -u -k 5.15.167
+    mv /home/gem5/5.15.199 /lib/modules/5.15.199
+    depmod --quick -a 5.15.199
+    update-initramfs -u -k 5.15.199
 elif [ "$DISTRO_VERSION" = "24.04" ]; then
     mv /home/gem5/6.8.12 /lib/modules/6.8.12
     depmod --quick -a 6.8.12
