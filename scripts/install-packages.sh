@@ -38,7 +38,10 @@ update-alternatives --install /usr/bin/cpp cpp /usr/bin/cpp-13 130
 update-alternatives --set cpp /usr/bin/cpp-13
 
 # Install desired packages
-sudo apt-get -y -o Dpkg::Options::="--force-confnew" install python3-pip gfortran cmake libpfm4 libpfm4-dev ndctl daxctl e2fsprogs xfsprogs util-linux numactl flex bison openmpi-bin libopenmpi-dev
+sudo apt-get -y -o Dpkg::Options::="--force-confnew" install python3-pip gfortran cmake libpfm4 libpfm4-dev ndctl daxctl e2fsprogs xfsprogs util-linux numactl flex bison openmpi-bin libopenmpi-dev patchelf
+# autotools for the ompi (autogen.pl) and cMPI/MPICH (autogen.sh) source builds
+# in install-benchmarks.sh -- previously only present as transitive deps.
+sudo apt-get -y -o Dpkg::Options::="--force-confnew" install autoconf automake libtool
 # openmpi-bin libopenmpi-dev
 # WILLADDED
 # sudo apt-get -y -o Dpkg::Options::="--force-confnew" ubuntu-dbgsym-keyring

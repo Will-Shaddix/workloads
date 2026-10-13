@@ -149,7 +149,7 @@ build {
 
   provisioner "file" {
     destination = "/home/gem5"
-    source      = "modules/u2204/files/5.15.193" 
+    source      = "modules/u2204/files/5.15.199" 
 
   }
 
@@ -162,6 +162,7 @@ build {
     inline = [
       "mkdir -p /home/gem5/workloads",
       "mkdir -p /home/gem5/workloads/annotate",
+      "mkdir -p /home/gem5/workloads/cmpi",
     ]
   }
 
@@ -217,6 +218,11 @@ build {
 
   provisioner "file" {
     destination = "/home/gem5/workloads/"
+    source      = "osu-micro-benchmarks-8.0b2"
+  }
+
+  provisioner "file" {
+    destination = "/home/gem5/workloads/"
     source      = "simple-vector-bench"
   }
 
@@ -228,6 +234,32 @@ build {
   provisioner "file" {
     destination = "/home/gem5/workloads/"
     source      = "UME"
+  }
+
+  provisioner "file" {
+    destination = "/home/gem5/workloads/"
+    source      = "../../ompi"
+  }
+
+  # cMPI (MPICH 4.2.3 + CXL-SHM, ported to AArch64). The trailing slash uploads
+  # the tree's contents into /home/gem5/workloads/cmpi (created above);
+  # install-benchmarks.sh builds it into cmpi/build-output.
+  provisioner "file" {
+    destination = "/home/gem5/workloads/cmpi"
+    source      = "../../cMPI/mpich/"
+  }
+
+  provisioner "file" {
+    destination = "/home/gem5/workloads/"
+    source      = "/home/wshaddix/Research/cxl_like_coherency/workloads/graph500-graph500-3.0.0"
+  }
+
+  # OSU single-OS artifact fix: per-host-copy scripts (make_host_copies.sh,
+  # per_host.sh, check_copies.sh, maps_dump.c, check_maps.py). install-benchmarks.sh
+  # consumes these from /home/gem5/workloads/osu_artifact_fix/.
+  provisioner "file" {
+    destination = "/home/gem5/workloads/"
+    source      = "osu_artifact_fix"
   }
 
   provisioner "shell" {

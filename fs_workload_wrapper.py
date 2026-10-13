@@ -119,19 +119,29 @@ class ExitEventHandlerWrapper:
         take_checkpoint: bool,
         restore_checkpoint: bool,
         checkpoint_path: Union[Path, None],
+        switch_and_checkpoint: bool = False,
     ):
-        if take_checkpoint and restore_checkpoint:
+        # `switch_and_checkpoint` is an opt-in mode: restore from a pre-ROI
+        # (boot) checkpoint, fast-forward to the ROI under the starting core,
+        # then switch to the detailed core, take a checkpoint, and CONTINUE.
+        # In that mode take+restore are both legal, and even though we restore
+        # we must still react to the ROI (so reacted_yet starts False and the
+        # regions-to-skip are honoured).
+        if take_checkpoint and restore_checkpoint and not switch_and_checkpoint:
             raise ValueError(
                 "Both `take_checkpoint` and `restore_checkpoint` "
                 "can not be True at the same time."
             )
+        self._switch_and_checkpoint = switch_and_checkpoint
         self._sample_stats = sample_stats
         self._sample_period = sample_period
         self._num_regions_to_skip = (
-            num_regions_to_skip if not restore_checkpoint else 0
+            num_regions_to_skip
+            if (not restore_checkpoint or switch_and_checkpoint)
+            else 0
         )
         self._num_regions_skipped = 0
-        self._reacted_yet = restore_checkpoint
+        self._reacted_yet = restore_checkpoint and not switch_and_checkpoint
         self._take_checkpoint = take_checkpoint
         self._checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
 
@@ -139,7 +149,10 @@ class ExitEventHandlerWrapper:
         if self._take_checkpoint:
             if self._checkpoint_path is None:
                 raise ValueError("Checkpoint base path is not provided.")
-            if isinstance(board.get_processor(), SwitchableProcessor):
+            if (
+                isinstance(board.get_processor(), SwitchableProcessor)
+                and not self._switch_and_checkpoint
+            ):
                 raise ValueError(
                     "Checkpointing is not supported with SwitchableProcessor."
                 )
@@ -279,6 +292,8 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
         take_checkpoint: bool,
         restore_checkpoint: bool,
         checkpoint_base_path: Optional[Union[str, Path]],
+        switch_and_checkpoint: bool = False,
+        continue_after_work_end: bool = False,
     ):
         super().__init__(
             sample_stats,
@@ -287,9 +302,13 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
             take_checkpoint,
             restore_checkpoint,
             checkpoint_base_path,
+            switch_and_checkpoint,
         )
         self._mss_flag = 0
         self._num_processes = num_processes
+        # TEMPORARY (OSU): when True, do NOT stop the sim at the final work_end
+        # (roi_end). See handle_work_end. Only the OSU wrappers set this.
+        self._continue_after_work_end = continue_after_work_end
 
     def _get_exit_event_handler(self, board: AbstractBoard):
         def handle_exit():
@@ -358,7 +377,37 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                 if num_work_begin_received == self._num_processes:
                     reset_stats()
                     inform("Reset sim stats.")
-                    if self._take_checkpoint:
+                    if self._switch_and_checkpoint:
+                        # Opt-in mode: warm up under the starting (Timing) core,
+                        # then switch to the detailed (O3) core, take a
+                        # checkpoint, and CONTINUE running (do NOT end the sim).
+                        if can_switch:
+                            processor.switch()
+                            inform("Switched to the detailed processor.")
+                        if self._take_checkpoint:
+                            take_checkpoint(self._checkpoint_path)
+                            inform(
+                                f"Took a checkpoint in {self._checkpoint_path}."
+                            )
+                            copy_file(
+                                "process_info.txt",
+                                get_outdir(),
+                                self._checkpoint_path,
+                            )
+                            copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
+                            copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
+                            copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
+                        self._reacted_yet = True
+                        self._mss_flag += 1
+                        board.setMSSFlag(self._mss_flag)
+                        yield (
+                            SimStep.REMAINING_TIME
+                            if not self._sample_stats
+                            else self._sample_period
+                        )
+                    elif self._take_checkpoint:
+                        self._mss_flag += 1
+                        board.setMSSFlag(self._mss_flag)
                         take_checkpoint(self._checkpoint_path)
                         inform(
                             f"Took a checkpoint in {self._checkpoint_path}."
@@ -382,24 +431,25 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                         # Open Portability Abstraction Layer
                         copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
                         # DEDDALLIW
-                        
+
                         self._reacted_yet = True
                         inform(
                             "Set `_reacted_yet` to True although "
                             "it's probably not going to be used."
                         )
                         yield SimStep.STOP
-                    if can_switch:
-                        processor.switch()
-                        inform("Switched to the next processor.")
-                    self._reacted_yet = True
-                    self._mss_flag += 1
-                    board.setMSSFlag(self._mss_flag)
-                    yield (
-                        SimStep.REMAINING_TIME
-                        if not self._sample_stats
-                        else self._sample_period
-                    )
+                    else:
+                        if can_switch:
+                            processor.switch()
+                            inform("Switched to the next processor.")
+                        self._reacted_yet = True
+                        self._mss_flag += 1
+                        board.setMSSFlag(self._mss_flag)
+                        yield (
+                            SimStep.REMAINING_TIME
+                            if not self._sample_stats
+                            else self._sample_period
+                        )
                 else:
                     yield SimStep.REMAINING_TIME
             while True:
@@ -441,7 +491,23 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                     not_dumped_yet = False
                     self._mss_flag += 1
                     board.setMSSFlag(self._mss_flag)
-                    yield SimStep.STOP
+                    if self._continue_after_work_end:
+                        # TEMPORARY (OSU) BYPASS: do NOT stop at roi_end. OSU's
+                        # C printf output to board.terminal is block-buffered
+                        # and only flushes when the process exits (after
+                        # roi_end -> omb_mpi_finalize -> return). Stopping here
+                        # loses the entire results table. Keep running so the
+                        # program exits and flushes; the OSU table then appears
+                        # in board.terminal and you can kill the run. Stats are
+                        # already dumped above, so the metric is captured.
+                        # PROPER FIX (next image rebuild): fflush(stdout) right
+                        # before roi_end_() in mpi_exec_main.c, or move roi_end_
+                        # after the output is flushed.
+                        inform("OSU bypass: not stopping at work_end; letting "
+                               "the process exit so its output flushes.")
+                        yield SimStep.REMAINING_TIME
+                    else:
+                        yield SimStep.STOP
                 else:
                     yield (
                         SimStep.REMAINING_TIME
@@ -515,6 +581,7 @@ class FSWorkloadWrapper:
             'echo "12345" | sudo -S numactl --hardware\n'
             'which mpicc\n'
             'which mpirun\n'
+            'filefrag -v /mnt/pmem/ompi-shm'
             "# Waiting for 10 minutes to make sure all services have started.\n"
             "# This will reduce interference with the workload.\n"
             'echo "Waiting for 120 seconds for services to start."\n'
@@ -594,6 +661,7 @@ class FSWorkloadWrapper:
         take_checkpoint: bool,
         restore_checkpoint: bool,
         checkpoint_path: Optional[Union[str, Path]],
+        switch_and_checkpoint: bool = False,
     ):
         self._exit_handler = ExitEventHandlerWrapper(
             sample_stats,
@@ -602,6 +670,7 @@ class FSWorkloadWrapper:
             take_checkpoint,
             restore_checkpoint,
             checkpoint_path,
+            switch_and_checkpoint,
         )
 
     def get_exit_event_handler(
@@ -612,6 +681,7 @@ class FSWorkloadWrapper:
         take_checkpoint: bool,
         restore_checkpoint: bool,
         checkpoint_path: Optional[Union[str, Path]],
+        switch_and_checkpoint: bool = False,
     ):
         self._create_exit_event_handler(
             sample_stats,
@@ -619,6 +689,7 @@ class FSWorkloadWrapper:
             take_checkpoint,
             restore_checkpoint,
             checkpoint_path,
+            switch_and_checkpoint,
         )
         if self._exit_handler is None:
             raise RuntimeError("Failed to create an exit event handler.")
@@ -638,6 +709,40 @@ class FSMPIWorkloadWrapper(FSWorkloadWrapper):
     ):
         super().__init__(cwd, binary_name, num_processes, num_regions_to_skip)
 
+    @staticmethod
+    def _pmix_mca_prefix():
+        """Env-var prefix forcing a PMIx gds component into the guest mpirun.
+
+        This Python wrapper is the gem5 CONFIG script: it runs on the x86 host
+        and emits the ARM guest's shell command as text. If the host launch
+        environment (set by the run .sh via `export PMIX_MCA_gds=...`, preserved
+        because `helper` just execs the gem5 binary) carries PMIX_MCA_gds, we
+        bake the LITERAL `PMIX_MCA_gds=<val> ` onto the guest mpirun line. Nothing
+        is propagated across the host->guest boundary at runtime -- the guest
+        just runs the literal natively -- so the host/guest arch difference is
+        irrelevant (same as the --mca flags, which are also host-generated text).
+
+        mpirun is the PMIx-server HNP and all ranks are its local children, so
+        the value reaches server and clients alike. `gds=hash` makes every rank
+        keep its OWN in-process copy of the modex/job data instead of the
+        shared-memory dstore (ds12/ds21), whose r--s segments are physically
+        shared across the simulated hosts -- the clean read-only lines that
+        otherwise pay the coherency tax. Read at MPI_Init (before roi_begin), so
+        it is baked into the checkpoint; each gds variant needs its OWN take.
+        Empty when unset, so existing runs are unaffected.
+        """
+        val = os.environ.get("PMIX_MCA_gds", "").strip()
+        if val:
+            print(f"[pmix-gds] host env PMIX_MCA_gds={val} detected -> baking "
+                  f"'PMIX_MCA_gds={val} ' onto the guest mpirun "
+                  f"(gds=hash => per-process modex store, no shared dstore segment).",
+                  flush=True)
+            return f"PMIX_MCA_gds={val} "
+        print("[pmix-gds] PMIX_MCA_gds not set in host env -> guest mpirun "
+              "unchanged (PMIx picks the default shared-memory dstore).",
+              flush=True)
+        return ""
+
     def _create_exit_event_handler(
         self,
         sample_stats: bool,
@@ -645,6 +750,7 @@ class FSMPIWorkloadWrapper(FSWorkloadWrapper):
         take_checkpoint: bool,
         restore_checkpoint: bool,
         checkpoint_path: Optional[Union[str, Path]],
+        switch_and_checkpoint: bool = False,
     ):
         self._exit_handler = MPIExitEventHandlerWrapper(
             self._num_processes,
@@ -654,6 +760,10 @@ class FSMPIWorkloadWrapper(FSWorkloadWrapper):
             take_checkpoint,
             restore_checkpoint,
             checkpoint_path,
+            switch_and_checkpoint,
+            # OSU wrappers set this class attr True; NPB leaves it absent/False.
+            continue_after_work_end=getattr(
+                self, "_continue_after_work_end", False),
         )
 
 
@@ -718,6 +828,7 @@ class BootWrapper(FSWorkloadWrapper):
         take_checkpoint,
         restore_checkpoint,
         checkpoint_path,
+        switch_and_checkpoint=False,
     ):
         inform(
             "BootCommandWrapper ignores all of `sample_stats`, "
@@ -868,6 +979,26 @@ ret b17c
                 processor.add_reg_index_override(override)
 
 
+def _hpcg_workload_cmd(binary_name: str, nx: int, ny: int, nz: int,
+                       rt: int) -> str:
+    """xhpcg argv shared by the vader and cxlbuf HPCG wrappers.
+
+    Geometry/runtime go on the COMMAND LINE (--nx/--ny/--nz/--rt), not via
+    hpcg.dat. The old echo'd dat file was silently ignored: ReadHpcgDat skips
+    the first two lines as headers, and bash echo does not interpret \\n, so
+    the single-line file was consumed as "header" and every run fell back to
+    nx=ny=nz=16, 1800s. CLI args are parsed identically by every rank
+    (init.cpp cparams) and bypass the file.
+
+    NOTE dims are the LOCAL grid PER RANK, and each must be >= 16 and
+    divisible by 8 (3 levels of MG coarsening). rt=0 selects HPCG's
+    quickPath: minimal pre-ROI validation/timing phases and exactly one timed
+    CG set -- which is all the sim measures anyway (checkpoint at the set's
+    roi_begin, stop at its roi_end).
+    """
+    return f"./{binary_name} --nx={nx} --ny={ny} --nz={nz} --rt={rt}"
+
+
 class HPCGWrapper(FSMPIWorkloadWrapper):
     snippet = """
 offset: aaaaaaaa0000
@@ -931,13 +1062,15 @@ ret 21eec
         self._y = dim_y
         self._z = dim_z
         self._secs = seconds
-        self._dat_content = f'"{self._x} {self._y} {self._z}\\n{self._secs}"'
-        self._write_dat = f"echo {self._dat_content} > hpcg.dat"
 
     def _generate_cmdline(self):
-        return f"{self._write_dat};\n" + _mpirun_command_template.format(
+        # See _hpcg_workload_cmd for why CLI args replace hpcg.dat and the
+        # dim/rt constraints.
+        return _mpirun_command_template.format(
             num_processes=self._num_processes,
-            workload_cmd=f"./{self._binary_name}",
+            workload_cmd=_hpcg_workload_cmd(
+                self._binary_name, self._x, self._y, self._z, self._secs
+            ),
         )
 
     def generate_id_dict(self):
@@ -1212,6 +1345,110 @@ class MPINPBWrapper(FSMPIWorkloadWrapper):
         }
 
 
+# The vader BASELINE wrappers for graph500/hpcg export NOTHING extra: like NPB
+# and OSU, the binaries must be built with the SYSTEM mpicc (see
+# install-benchmarks.sh) so they carry no RUNPATH, and the baseline then runs
+# on the system OpenMPI + system vader by default (LD_LIBRARY_PATH unset).
+#
+# History (do not re-add custom-ompi exports here): the July-19 image built
+# graph500/xhpcg with the CUSTOM mpicc, baking
+# RUNPATH=/home/gem5/workloads/ompi/build-output/lib into the ELF. That forced
+# the baseline onto the custom ompi's vader BTL -- a component nothing had ever
+# exercised (custom ompi has only ever run cxlbuf) -- which segfaults every
+# rank at MPI_Init. The identical annotated binary runs fine under gem5 on the
+# cxlbuf device path, so the binary/annotations are exonerated; the bug is
+# custom-vader. The device wrappers still select the custom stack via
+# LD_LIBRARY_PATH in generate_cmdline (they need cxlbuf), which works with a
+# system-built binary exactly as the NPB device runs already do.
+
+
+def _graph500_env_exports(nbfs: int) -> str:
+    """Env knobs shared by the vader and cxlbuf graph500 wrappers. Exported in
+    the readfile shell before mpirun; all ranks are LOCAL (one OS), so mpirun's
+    forked children inherit them -- same mechanism MMAP_DONE_PATH already uses.
+
+    SKIP_VALIDATION is an official graph500 env var: it drops the per-root
+    validate_result inside the ROI, leaving pure BFS + AML message traffic.
+    NBFS caps the BFS-root count (stock main.c hard-codes 64, far too many to
+    simulate). NBFS is honored ONLY by binaries built with the NBFS patch in
+    workloads/graph500-graph500-3.0.0/src/main.c -- a stock binary silently
+    runs all 64 roots, so check "Running BFS" lines in board.terminal.
+    """
+    return (
+        "# Graph500 knobs (see _graph500_env_exports).\n"
+        "export SKIP_VALIDATION=1\n"
+        f"export NBFS={nbfs}\n"
+    )
+
+
+class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
+    """Graph500 v3.0.0 reference BFS over the STOCK BTLs (vader) -- the
+    baseline analog of MPIGraph500HardwareBufferWrapper.
+
+    ROI (src/main.c): roi_begin_ fires after graph generation, CSR
+    construction, root selection, and one warm-up BFS (+ its validation);
+    the ROI is the timed BFS loop over the roots; roi_end_ precedes the
+    stats/SSSP section. Every rank calls roi_begin_/roi_end_ once, so the
+    NPB checkpoint-at-work_begin / stop-at-work_end flow applies unchanged.
+
+    graph500 requires a POWER-OF-TWO rank count (SIZE_MUST_BE_POWER_OF_TWO
+    in common.h); 16 procs over 1/2/4 hosts is fine.
+    """
+
+    _G500_DIR = "/home/gem5/workloads/graph500-graph500-3.0.0/src"
+    # Workload-name -> binary. roi_begin_/roi_end_ only bracket the BFS
+    # kernel, so the sssp/custom variants still measure BFS unless main.c
+    # grows more annotations; reference_bfs is the default experiment.
+    _variant_translator = {
+        "graph500": "graph500_reference_bfs",
+        "graph500_bfs": "graph500_reference_bfs",
+        "graph500_sssp": "graph500_reference_bfs_sssp",
+        "graph500_custom": "graph500_custom_bfs",
+    }
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--num-processes", type=int, required=True)
+        parser.add_argument(
+            "--workload", type=str, default="graph500",
+            choices=MPIGraph500Wrapper._variant_translator.keys(),
+        )
+        parser.add_argument("--scale", type=int, required=True)
+        parser.add_argument("--edgefactor", type=int, default=16)
+        parser.add_argument("--nbfs", type=int, default=4)
+        p = parser.parse_args(args)
+        return [p.num_processes, p.workload, p.scale, p.edgefactor, p.nbfs]
+
+    def __init__(self, num_processes: int, workload: str = "graph500",
+                 scale: int = 16, edgefactor: int = 16, nbfs: int = 4):
+        binary_name = MPIGraph500Wrapper._variant_translator[workload.lower()]
+        super().__init__(self._G500_DIR, binary_name, num_processes)
+        self._workload = workload.lower()
+        self._scale = scale
+        self._edgefactor = edgefactor
+        self._nbfs = nbfs
+
+    def _generate_cmdline(self):
+        workload_cmd = f"./{self._binary_name} {self._scale} {self._edgefactor}"
+        return (
+            _graph500_env_exports(self._nbfs)
+            + _mpirun_command_template.format(
+                num_processes=self._num_processes, workload_cmd=workload_cmd
+            )
+        )
+
+    def generate_id_dict(self):
+        return {
+            "name": "graph500-vader",
+            "workload": self._workload,
+            "num-processes": self._num_processes,
+            "scale": self._scale,
+            "edgefactor": self._edgefactor,
+            "nbfs": self._nbfs,
+        }
+
+
 class SimpleVectorWrapper(FSWorkloadWrapper):
     def __init__(
         self,
@@ -1431,9 +1668,29 @@ class StreamWrapper(SimpleVectorWrapper):
         }
 
 class MPINPBHardwareBufferWrapper(MPINPBWrapper):
-    def __init__(self, num_processes: int, workload: str, size: str, segment_size_mb: int = 16):
+    def __init__(self, num_processes: int, workload: str, size: str, segment_size_mb: int = 16,
+                 device_backing: str = "devdax", host_mpsc: bool = False,
+                 mpsc_size_mb: int = 1, spsc_size_mb: int = 1):
         super().__init__(num_processes=num_processes, workload=workload, size=size)
         self._segment_size_mb = segment_size_mb
+        # MPSC receive-ring / SPSC staging-lane sizes (MiB). Emitted as
+        # btl_cxlbuf_mpsc_size / spsc_size so the BTL agrees with the device.
+        # Defaults 1/1 = legacy layout. See _cxlbuf_mpirun.
+        self._mpsc_size_mb = mpsc_size_mb
+        self._spsc_size_mb = spsc_size_mb
+        # host_mpsc: BTL allocates its receive ring from the cxl_mpsc driver
+        # (cacheable host DRAM) instead of polling the device MPSC region.
+        # Requires a --host-mpsc boot (reserved-memory pools + driver).
+        self._host_mpsc = host_mpsc
+        # How the cxlbuf pool is exposed to the guest:
+        #   "devdax" -> ndctl -m devdax --map=mem; BTL mmaps the /dev/dax0.0 char device.
+        #   "fsdax"  -> ndctl -m fsdax; ext4 mounted -o dax; BTL mmaps a fallocated file.
+        # fsdax routes through the normal block/fs mmap path (which restores cleanly in
+        # the baseline) instead of the devdax direct-PFN path.
+        self._device_backing = device_backing
+        self._cxl_device_path = (
+            "/mnt/pmem/cxlpool" if device_backing == "fsdax" else "/dev/dax0.0"
+        )
 
     @staticmethod
     def parse_args(args):
@@ -1442,6 +1699,11 @@ class MPINPBHardwareBufferWrapper(MPINPBWrapper):
         parser.add_argument("--workload", type=str, required=True)
         parser.add_argument("--size", type=str, required=True)
         parser.add_argument("--segment-size-mb", type=int, default=16)
+        parser.add_argument("--device-backing", type=str,
+                            choices=["devdax", "fsdax"], default="devdax")
+        parser.add_argument("--host-mpsc", action="store_true")
+        parser.add_argument("--mpsc-size-mb", type=int, default=1)
+        parser.add_argument("--spsc-size-mb", type=int, default=1)
 
         parsed_args = parser.parse_args(args)
         return [
@@ -1449,22 +1711,134 @@ class MPINPBHardwareBufferWrapper(MPINPBWrapper):
             parsed_args.workload,
             parsed_args.size,
             parsed_args.segment_size_mb,
+            parsed_args.device_backing,
+            parsed_args.host_mpsc,
+            parsed_args.mpsc_size_mb,
+            parsed_args.spsc_size_mb,
         ]
 
-    def _generate_cmdline(self):
-        workload_cmd = f"./{self._binary_name}"
+    def _cxlbuf_mpirun(self, workload_cmd):
+        """Build the cxlbuf-BTL mpirun line for an arbitrary workload command.
+        Factored out so non-NPB device workloads (e.g. OSU) reuse the exact
+        same BTL/coll/segment MCA flags -- only workload_cmd differs."""
         segment_size_bytes = self._segment_size_mb * 1024 * 1024
+        mpsc_size_bytes = self._mpsc_size_mb * 1024 * 1024
+        spsc_size_bytes = self._spsc_size_mb * 1024 * 1024
+        host_mpsc_args = (
+            "--mca btl_cxlbuf_host_mpsc 1 " if self._host_mpsc else ""
+        )
         return (
+            self._pmix_mca_prefix() +
             f'mpirun -np {self._num_processes} --allow-run-as-root --noprefix --bind-to core '
             "--mca btl cxlbuf,self "
             "--mca pml ob1 "
-            f"--mca btl_cxlbuf_cxl_device_path /mnt/pmem/ompi-shm "
+            # Force collectives through point-to-point over the cxlbuf BTL
+            # (basic/libnbc), NOT shared-memory collectives (coll/sm). All
+            # ranks are local peers (one OS, NUMA "hosts"), so OMPI would
+            # otherwise pick coll/sm, whose shared buffer is read/written
+            # cross-"host" during MPI_Allreduce etc. -> coherency tax our
+            # device never sees. Matches the vader baseline's coll config so
+            # the ONLY cross-rank data is device-mediated messages.
+            "--mca coll basic,self,libnbc "
+            "--mca coll_hcoll_enable 0 "
+            f"--mca btl_cxlbuf_cxl_device_path {self._cxl_device_path} "
             f"--mca btl_cxlbuf_segment_size {segment_size_bytes} "
+            # MPSC receive-ring / SPSC staging-lane sizes; must match the device
+            # (mpsc_size / spsc_size) and the run script's segment math.
+            f"--mca btl_cxlbuf_mpsc_size {mpsc_size_bytes} "
+            f"--mca btl_cxlbuf_spsc_size {spsc_size_bytes} "
             f"--mca btl_cxlbuf_max_send_size 4000 "
             f"--mca btl_cxlbuf_eager_limit 4000 "
             f"--mca btl_cxlbuf_rndv_eager_limit 4000 "
+            + host_mpsc_args +
             "--mca shmem mmap "
             f"{workload_cmd}"
+        )
+
+    def _generate_cmdline(self):
+        return self._cxlbuf_mpirun(f"./{self._binary_name}")
+
+    def _generate_device_setup(self):
+        """Guest commands that create the cxlbuf pool device (devdax or fsdax)."""
+        segment_size_bytes = self._segment_size_mb * 1024 * 1024
+        mpsc_size_bytes = self._mpsc_size_mb * 1024 * 1024
+        # Load the cxl_mpsc host-MPSC pool driver (cacheable_mpsc_plan phase
+        # 2). ring_bytes sizes each per-rank MPSC ring; it MUST match the BTL's
+        # btl_cxlbuf_mpsc_size and the device mpsc_size (all driven by
+        # --mpsc-size-mb). Harmless no-op when the module is absent (old image)
+        # or the DTB has no gem5,cxl-mpsc reserved-memory nodes (run without
+        # --host-mpsc): the driver init returns -ENODEV, modprobe fails, and
+        # the || true keeps the readfile going. (An old image's driver ignores
+        # the unknown ring_bytes param harmlessly -> stays at its 1MiB default.)
+        mpsc_driver_setup = (
+            f"echo 12345 | sudo -S sh -c 'modprobe cxl_mpsc ring_bytes={mpsc_size_bytes} || "
+            "modprobe cxl_mpsc || true'\n"
+            "ls -l /dev/cxl_mpsc 2>/dev/null"
+            " || echo 'cxl_mpsc: no device (driver not loaded)'\n"
+            # Driver acceptance test (mpi_files/cxl_mpsc_test.c): runs only
+            # when both the device and the staged binary exist; as root so
+            # the pagemap PA check gets real PFNs.
+            "if [ -e /dev/cxl_mpsc ] && [ -x /home/gem5/cxl_mpsc_test ]; then"
+            " echo 12345 | sudo -S /home/gem5/cxl_mpsc_test 0; fi\n"
+        )
+        if self._device_backing == "fsdax":
+            # The BTL opens O_RDWR (no O_CREAT) and never extends the file, so it
+            # must be pre-sized to the full pool (n_ranks * segment_size) or a
+            # rank touching its slice past EOF will SIGBUS. ext4 metadata lives
+            # before the file extents, so the pmem region must be larger than this.
+            pool_size = self._num_processes * segment_size_bytes
+            pool_size_mb = pool_size // (1024 * 1024)
+            path = self._cxl_device_path
+            return (
+                mpsc_driver_setup +
+                "# Build fsdax pool for the cxlbuf hardware buffer.\n"
+                "# The device delivers each message at a LINEAR offset from the\n"
+                "# receiver's segment base, so the pool file MUST be physically\n"
+                "# contiguous. ext4 interleaves per-block-group metadata, which\n"
+                "# fragments large (>128MB) files -- filefrag shows physical gaps\n"
+                "# (expected != physical_offset) and any segment straddling a gap\n"
+                "# gets messages mis-delivered. XFS allocates large files as a\n"
+                "# single contiguous extent, so prefer it; fall back to ext4.\n"
+                "# We also dd-zero the file (not fallocate) so the extents are\n"
+                "# WRITTEN, not 'unwritten': on DAX an unwritten extent is\n"
+                "# converted on first write, which can change the physical layout\n"
+                "# out from under the device's linear-offset assumption.\n"
+                "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+                "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax --align=2m'\n"
+                "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
+                "# Prefer XFS (contiguous large-file extents); fall back to ext4.\n"
+                "# agcount=1: one allocation group so a large file is a SINGLE\n"
+                "# contiguous extent (default agcount=4 leaves a gap at each AG\n"
+                "# boundary when the file spills past one AG).\n"
+                "echo 12345 | sudo -S sh -c 'if command -v mkfs.xfs >/dev/null 2>&1; then mkfs.xfs -f -m reflink=0 -d agcount=1 /dev/pmem0; else mkfs.ext4 -F /dev/pmem0; fi'\n"
+                "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem'\n"
+                "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem'\n"
+                "# dd-zero (not fallocate) -> WRITTEN, contiguous extents.\n"
+                f"echo 12345 | sudo -S sh -c 'dd if=/dev/zero of={path} bs=1M count={pool_size_mb} conv=fsync'\n"
+                f"echo 12345 | sudo -S sh -c 'chmod 666 {path} || true'\n"
+                "echo 12345 | sudo -S sh -c 'sync'\n"
+                "echo 'fsdax pool contiguity (want 1 extent / no physical gaps):'\n"
+                f"echo 12345 | sudo -S sh -c 'filefrag -v {path}'\n"
+                "echo 'fsdax setup:'\n"
+                "echo 12345 | sudo -S sh -c 'mount | grep pmem || true'\n"
+                f"echo 12345 | sudo -S sh -c 'ls -l {path} || true'\n"
+            )
+        # devdax (default)
+        return (
+            mpsc_driver_setup +
+            "# Build devdax device for the cxlbuf hardware buffer (one\n"
+            "# contiguous physical region; the BTL mmaps /dev/dax0.0 directly).\n"
+            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+            # --map=mem stores the devdax ZONE_DEVICE page-struct metadata in
+            # system RAM (which IS checkpointed) instead of inside the device
+            # (which is NOT) -- so the kernel's devdax bookkeeping survives a
+            # post-mmap restore. (Baseline fsdax/normal-mem keeps it in RAM too.)
+            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m devdax --map=mem --align=2m'\n"
+            "# Make the dax device accessible to the (non-root) gem5 user.\n"
+            "echo 12345 | sudo -S sh -c 'chmod 666 /dev/dax0.0 || true'\n"
+            "echo 'devdax setup:'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl list || true'\n"
+            "echo 12345 | sudo -S sh -c 'ls -l /dev/dax* || true'\n"
         )
 
     def generate_cmdline(self):
@@ -1480,28 +1854,15 @@ class MPINPBHardwareBufferWrapper(MPINPBWrapper):
             "echo $PASS | sudo -S ip link set lo up\n"
             "# 3. Check if any other interfaces exist (eth0, etc.)\n"
             "ip link show\n"
-            "# Build fsdax device\n"
-            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
-            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax'\n"
-            "# Verify DAX flag (reading usually doesn't require root)\n"
-            "echo 12345 | sudo -S sh -c 'ls -l /sys/block/pmem0/queue/dax || true'\n"
-            "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
-            "# \n"
-            "echo 12345 | sudo -S sh -c 'mkfs.ext4 -F /dev/pmem0'\n"
-            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem'\n"
-            "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem'\n"
-            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem/ompi-shm'\n"
-            "echo 12345 | sudo -S sh -c 'chown gem5:gem5 /mnt/pmem/ompi-shm'\n"
-            "echo 12345 | sudo -S sh -c 'chmod 777 /mnt/pmem/ompi-shm'\n"
-            "echo 'running ls of /mnt/pmem/'\n"
-            "echo 12345 | sudo -S sh -c 'ls -la /mnt/pmem/'\n"
-            "# DEDDALLIW\n"
+            + self._generate_device_setup()
+            + "# DEDDALLIW\n"
             "# Disabling ASLR.\n"
             'echo "12345" | sudo -S sysctl -w kernel.randomize_va_space=0\n\n'
             "# Waiting for 10 minutes to make sure all services have started.\n"
             "# This will reduce interference with the workload.\n"
             'echo "Waiting for 120 seconds for services to start."\n'
-            "sleep 120\n"
+            'echo "for debugging purposes we are only waiting 5 seconds"\n'
+            "sleep 5\n"
             'echo "Wait is over."\n\n'
             "# Changing directory to the right cwd.\n"
             "# WILLADDED\n"
@@ -1524,7 +1885,48 @@ class MPINPBHardwareBufferWrapper(MPINPBWrapper):
             "m5 checkpoint \n\n"
             "# Running the command to launch workload.\n"
             f"{self._generate_cmdline()} &\n\n"
-            f"# Storing process mmap to host.\n"
+            # --- PAGEMAP EXPERIMENT START (temporary; delete to END marker to disable) ---
+            # Log each cxlbuf process's pool VA -> physical address. Runs right
+            # after mpirun (BEFORE the PID_DUMP wait) so it is already alive when
+            # the work-begin checkpoint fires and resumes on restore. Finds ranks
+            # by their pool mapping (devdax char dev or fsdax file; no PID_DUMP
+            # dependency).
+            # Compare PA BEFORE the checkpoint (expect 0x10..) vs AFTER restore:
+            #   0x10.. -> PTE fine (routing/restore bug);  DRAM -> PTE changed;
+            #   NOTPRESENT -> PTE cleared (re-fault pending).
+            # PAGEMAP-EXP disabled: kept for reference but no longer emitted (it
+            # was polluting board.terminal and interfering with data). Flip the
+            # `True` below to `False` to re-enable the dump.
+            + ("" if True else r'''cat > /tmp/pa.c <<'CEOF'
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(int c,char**v){
+  if(c<3)return 1;
+  char p[64]; snprintf(p,sizeof(p),"/proc/%s/pagemap",v[1]);
+  uint64_t va=strtoull(v[2],0,16), e=0;
+  int fd=open(p,O_RDONLY); if(fd<0){printf("OPENFAIL\n");return 1;}
+  if(pread(fd,&e,8,(va/4096)*8)!=8){printf("READFAIL\n");close(fd);return 1;}
+  close(fd);
+  if(e>>63) printf("PA=0x%lx\n",(unsigned long)((e&((1UL<<55)-1))*4096+va%4096));
+  else printf("NOTPRESENT(0x%lx)\n",(unsigned long)e);
+  return 0;
+}
+CEOF
+gcc -O0 -o /tmp/pa /tmp/pa.c 2>/tmp/pa_build.log
+# Make gem5-node resolvable so sudo doesn't eat a DNS timeout on every dump.
+echo 12345 | sudo -S sh -c 'grep -q gem5-node /etc/hosts || echo "127.0.0.1 gem5-node" >> /etc/hosts' 2>/dev/null
+(
+  while true; do
+    echo 12345 | sudo -S sh -c 'for mf in $(grep -lF __CXLDEV__ /proc/[0-9]*/maps 2>/dev/null); do pid=${mf#/proc/}; pid=${pid%/maps}; va=$(grep -m1 -F __CXLDEV__ /proc/$pid/maps | cut -d- -f1); [ -n "$va" ] && echo "[PAGEMAP-EXP] pid=$pid VA=0x$va $(/tmp/pa $pid 0x$va)"; done' 2>/dev/null
+    sleep 0.2
+  done
+) &
+'''.replace("__CXLDEV__", self._cxl_device_path))
+            # --- PAGEMAP EXPERIMENT END ---
+            + "# Storing process mmap to host.\n"
             "# Waiting for the PID_DUMP_PATH to be created.\n"
             "while true; do\n"
             "\tif [[ -d $PID_DUMP_PATH ]]; then\n"
@@ -1550,9 +1952,432 @@ class MPINPBHardwareBufferWrapper(MPINPBWrapper):
             "# Writing 1 to the mmap_done.txt file to indicate that mmap is done.\n"
             "echo 1 > $MMAP_DONE_PATH\n"
             "# Waiting for the workload to finish.\n"
-            'echo "checking size of files\n'
+            'echo "cxlbuf device info:"\n'
             'sleep 15 \n'
-            "ls -la /mnt/pmem/ompi-shm/ \n"
+            f"ls -l {self._cxl_device_path} \n"
             'echo "End of script"\n'
             "wait\n"
         )
+
+
+class MPIOSUHardwareBufferWrapper(MPINPBHardwareBufferWrapper):
+    """OSU pt2pt microbenchmarks (osu_latency / osu_bw) over the cxlbuf device.
+
+    Inherits ALL of MPINPBHardwareBufferWrapper's device machinery -- the pool
+    setup (_generate_device_setup), the cxlbuf MCA flags (_cxlbuf_mpirun), and
+    the outer boot/checkpoint script (generate_cmdline). Only three things
+    differ from an NPB run: the working directory (OSU's install tree), the
+    binary (osu_latency / osu_bw rather than <wl>.<class>.x), and the trailing
+    `-i <iterations>` argument.
+
+    OSU pt2pt is ALWAYS 2 processes -- one sender, one receiver. Pair with
+    `--num-hosts 2 --num-hns 2` so each host holds exactly one core: the two
+    ranks then land on different hosts by construction (cores_per_host = 1),
+    which is exactly the cross-host message-latency measurement we want, with
+    no --bind-to trickery needed (the mpirun already passes --bind-to core).
+    """
+
+    # Base OSU install dir; the per-category subdir (pt2pt / collective) is
+    # appended per run. pt2pt = osu_latency/osu_bw (2 ranks); collective =
+    # osu_allgather/osu_ialltoall/... (N ranks). The collective binaries need
+    # the annotate.c fix in c/mpi/collective/core/Makefile.am + an image
+    # rebuild before they exist in the guest.
+    _OSU_MPI_DIR = (
+        "/home/gem5/workloads/osu-micro-benchmarks-8.0b2/"
+        "install/libexec/osu-micro-benchmarks/mpi"
+    )
+    # NOTE: the work_end bypass is DISABLED (flag absent -> defaults False).
+    # It was only to flush OSU's board.terminal output; the per-size stats-dump
+    # markers (roi_measure_begin_/end_) now capture latency DURING the size loop
+    # (before roi_end), so the sim can stop cleanly at work_end. Keeping the
+    # bypass made OSU never terminate, hanging the restore loop's `wait` (only
+    # the first dir-latency ran). See MPIExitEventHandlerWrapper.
+
+    def __init__(self, benchmark: str, iterations: int = 1000,
+                 num_processes: int = 2, segment_size_mb: int = 16,
+                 device_backing: str = "devdax", host_mpsc: bool = False,
+                 max_bytes: int = 0, warmup: int = 0,
+                 mpsc_size_mb: int = 1, spsc_size_mb: int = 1,
+                 category: str = "pt2pt"):
+        # Bypass MPINPBWrapper's "<workload>.<size>.x" naming: init the base FS
+        # wrapper directly with the OSU dir + binary. Then set the device
+        # fields exactly as MPINPBHardwareBufferWrapper.__init__ would.
+        if category not in ("pt2pt", "collective"):
+            raise ValueError(f"category must be pt2pt/collective, got {category!r}")
+        self._category = category
+        FSMPIWorkloadWrapper.__init__(
+            self, f"{self._OSU_MPI_DIR}/{category}", benchmark, num_processes
+        )
+        self._num_processes = num_processes
+        self._benchmark = benchmark
+        self._iterations = iterations
+        # OSU -m: cap the max message size (bytes). 0 => OSU's default range
+        # (up to 4MiB). osu_bw at 4MiB under O3+CHI is very slow, so runs
+        # normally pass a cap; osu_latency's default range is small and fine.
+        self._max_bytes = max_bytes
+        # OSU -x: warmup (skip) iterations per size. These run under the sim
+        # too, so a large default (OSU uses ~100-200 for latency) inflates sim
+        # time. 0 => leave OSU's default; runs normally pass a small value.
+        self._warmup = warmup
+        self._segment_size_mb = segment_size_mb
+        self._mpsc_size_mb = mpsc_size_mb
+        self._spsc_size_mb = spsc_size_mb
+        self._host_mpsc = host_mpsc
+        self._device_backing = device_backing
+        self._cxl_device_path = (
+            "/mnt/pmem/cxlpool" if device_backing == "fsdax" else "/dev/dax0.0"
+        )
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--benchmark", type=str, required=True,
+                            help="OSU binary, e.g. osu_latency / osu_bw "
+                                 "(pt2pt) or osu_allgather / osu_ialltoall "
+                                 "(collective)")
+        parser.add_argument("--iterations", type=int, default=1000)
+        parser.add_argument("--num-processes", type=int, default=2)
+        parser.add_argument("--segment-size-mb", type=int, default=16)
+        parser.add_argument("--device-backing", type=str,
+                            choices=["devdax", "fsdax"], default="devdax")
+        parser.add_argument("--host-mpsc", action="store_true")
+        parser.add_argument("--max-bytes", type=int, default=0)
+        parser.add_argument("--warmup", type=int, default=0)
+        parser.add_argument("--mpsc-size-mb", type=int, default=1)
+        parser.add_argument("--spsc-size-mb", type=int, default=1)
+        parser.add_argument("--category", type=str, default="pt2pt",
+                            choices=["pt2pt", "collective"])
+        p = parser.parse_args(args)
+        return [p.benchmark, p.iterations, p.num_processes,
+                p.segment_size_mb, p.device_backing, p.host_mpsc,
+                p.max_bytes, p.warmup, p.mpsc_size_mb, p.spsc_size_mb,
+                p.category]
+
+    def _generate_cmdline(self):
+        # Use the colon form ":MAX" (cap max, keep default min), NOT the bare
+        # "MAX": this OMB refactor's single-value -m parse is broken (osu_util.c
+        # ~443 uses `token` uninitialized in the no-colon branch, so `-m 65536`
+        # sets max_message_size to garbage/0 -> empty size range -> the size
+        # loop runs zero iterations and the benchmark prints only the header).
+        # The colon branch initializes token correctly. Verified natively.
+        size_arg = f" -m :{self._max_bytes}" if self._max_bytes else ""
+        warmup_arg = f" -x {self._warmup}" if self._warmup else ""
+        args = f" -i {self._iterations}{warmup_arg}{size_arg}"
+        # OSU single-OS artifact fix: with PER_HOST_COPIES=1 (set by the run .sh,
+        # preserved because helper just execs gem5), route each rank through
+        # /home/gem5/hosts/per_host.sh so it execs its OWN host's private MPI/
+        # benchmark copy (no cross-host shared code/read-only pages). per_host.sh
+        # defaults OMPI_VARIANT=cxlbuf (the HACXL custom OMPI). Must be set at TAKE
+        # time (it decides which libs are mapped before roi_begin), so A (off) and
+        # B (on) are SEPARATE checkpoints. Default off -> unchanged ./<binary>.
+        if os.environ.get("PER_HOST_COPIES", "").strip() == "1":
+            print("[per-host-copies] routing OSU launch via /home/gem5/hosts/per_host.sh",
+                  flush=True)
+            target = f"/home/gem5/hosts/per_host.sh {self._binary_name}{args}"
+        else:
+            target = f"./{self._binary_name}{args}"
+        return self._cxlbuf_mpirun(target)
+
+    def generate_id_dict(self):
+        return {
+            "name": "osu-hwbuf",
+            "benchmark": self._benchmark,
+            "category": self._category,
+            "num-processes": self._num_processes,
+            "iterations": self._iterations,
+        }
+
+
+class MPIOSUWrapper(FSMPIWorkloadWrapper):
+    """OSU pt2pt (osu_latency / osu_bw) over the STOCK BTLs (vader) -- the vader
+    baseline analog of MPIOSUHardwareBufferWrapper. Same binary, same OSU args,
+    same ROI annotations (mpi_exec_main.c roi_begin_/roi_end_ -> work_begin per
+    rank, so the checkpoint-at-work_begin flow works identically), but messages
+    go through shared memory instead of the device. ALWAYS 2 processes.
+
+    The mpirun matches the device wrapper's flags where it matters --
+    `--bind-to core`, `--mca coll basic,self,libnbc`, `--mca coll_hcoll_enable
+    0` -- so the ONLY difference between the two sides is the transport
+    (self,vader vs cxlbuf,self). Pair with `--num-hosts 2 --num-hns 2` so the
+    two ranks land on different hosts (cores_per_host = 1), matching the device
+    OSU runs.
+    """
+
+    _OSU_MPI_DIR = (
+        "/home/gem5/workloads/osu-micro-benchmarks-8.0b2/"
+        "install/libexec/osu-micro-benchmarks/mpi"
+    )
+    # NOTE: the work_end bypass is DISABLED (flag absent -> defaults False).
+    # It was only to flush OSU's board.terminal output; the per-size stats-dump
+    # markers (roi_measure_begin_/end_) now capture latency DURING the size loop
+    # (before roi_end), so the sim can stop cleanly at work_end. Keeping the
+    # bypass made OSU never terminate, hanging the restore loop's `wait` (only
+    # the first dir-latency ran). See MPIExitEventHandlerWrapper.
+
+    # Vader transport-tuning variants. These isolate the two vader mechanisms
+    # that muddied the default-vader OSU results (verified against the
+    # OpenMPI 4.1.9 vader BTL source, opal/mca/btl/vader/btl_vader_component.c):
+    #
+    #   "default"  -- stock vader: small msgs use fast-boxes (fbox_max=32),
+    #                 large msgs use rendezvous with CMA single-copy.
+    #   "no-fbox"  -- btl_vader_fbox_max 0: disables the per-peer fast-box
+    #                 small-message path, so ALL sizes go through the shared
+    #                 FIFO. (fbox is a receiver-polled per-peer buffer; under
+    #                 the cross-host sim its polling generates coherency traffic
+    #                 the FIFO path does not.)
+    #   "no-rndv"  -- btl_vader_single_copy_mechanism none: disables the CMA
+    #                 single-copy rendezvous fast path, so large msgs fall back
+    #                 to the two-copy send protocol, fragmented into
+    #                 max_send_size (32K) eager chunks copied through shared
+    #                 memory ("splits into eager messages"). Chosen over raising
+    #                 btl_vader_eager_limit because the vader shared segment is
+    #                 only 16MB -- an 8MiB eager buffer x free-list would
+    #                 overflow it; single_copy=none needs no oversized buffers.
+    #   "emulated" -- btl_vader_single_copy_mechanism emulated: keeps ob1's RGET
+    #                 rendezvous above the eager limit, but the get is vader's
+    #                 single-copy EMULATION (sc_emu) instead of CMA. The
+    #                 receiver sends a GET request frag to the sender; the
+    #                 sender memcpys its user buffer into that frag (which lives
+    #                 in the receiver's shared segment, i.e. the dax range) and
+    #                 returns it; the receiver copies it out. One chunk of at
+    #                 most max_send_size - 48 B at a time (btl_vader_get.c:160,
+    #                 btl_vader_sc_emu.c:103-104, btl_vader_frag.h:158-211).
+    #
+    # The flag is read at BTL init (during MPI_Init, BEFORE roi_begin), so it is
+    # baked into the checkpoint -- each variant needs its OWN take.
+    _VADER_TUNE_MCA = {
+        "default": "",
+        "no-fbox": "--mca btl_vader_fbox_max 0 ",
+        "no-rndv": "--mca btl_vader_single_copy_mechanism none ",
+        "emulated": "--mca btl_vader_single_copy_mechanism emulated ",
+    }
+
+    def __init__(self, benchmark: str, iterations: int = 1000,
+                 num_processes: int = 2, max_bytes: int = 0, warmup: int = 0,
+                 vader_tune: str = "default", category: str = "pt2pt"):
+        if category not in ("pt2pt", "collective"):
+            raise ValueError(f"category must be pt2pt/collective, got {category!r}")
+        self._category = category
+        super().__init__(f"{self._OSU_MPI_DIR}/{category}", benchmark,
+                         num_processes)
+        self._num_processes = num_processes
+        self._benchmark = benchmark
+        self._iterations = iterations
+        self._max_bytes = max_bytes
+        self._warmup = warmup
+        if vader_tune not in self._VADER_TUNE_MCA:
+            raise ValueError(
+                f"vader_tune must be one of {list(self._VADER_TUNE_MCA)}, "
+                f"got {vader_tune!r}"
+            )
+        self._vader_tune = vader_tune
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--benchmark", type=str, required=True,
+                            help="OSU binary, e.g. osu_latency / osu_bw "
+                                 "(pt2pt) or osu_allgather / osu_ialltoall "
+                                 "(collective)")
+        parser.add_argument("--iterations", type=int, default=1000)
+        parser.add_argument("--num-processes", type=int, default=2)
+        parser.add_argument("--max-bytes", type=int, default=0)
+        parser.add_argument("--warmup", type=int, default=0)
+        parser.add_argument(
+            "--vader-tune", type=str, default="default",
+            choices=list(MPIOSUWrapper._VADER_TUNE_MCA),
+        )
+        parser.add_argument("--category", type=str, default="pt2pt",
+                            choices=["pt2pt", "collective"])
+        p = parser.parse_args(args)
+        return [p.benchmark, p.iterations, p.num_processes,
+                p.max_bytes, p.warmup, p.vader_tune, p.category]
+
+    def _generate_cmdline(self):
+        # Use the colon form ":MAX" (cap max, keep default min), NOT the bare
+        # "MAX": this OMB refactor's single-value -m parse is broken (osu_util.c
+        # ~443 uses `token` uninitialized in the no-colon branch, so `-m 65536`
+        # sets max_message_size to garbage/0 -> empty size range -> the size
+        # loop runs zero iterations and the benchmark prints only the header).
+        # The colon branch initializes token correctly. Verified natively.
+        size_arg = f" -m :{self._max_bytes}" if self._max_bytes else ""
+        warmup_arg = f" -x {self._warmup}" if self._warmup else ""
+        workload_cmd = (
+            f"./{self._binary_name} -i {self._iterations}"
+            f"{warmup_arg}{size_arg}"
+        )
+        return (
+            self._pmix_mca_prefix() +
+            f'mpirun -np {self._num_processes} --allow-run-as-root --noprefix '
+            "--bind-to core "
+            "--mca btl self,vader "
+            "--mca pml ob1 "
+            "--mca coll basic,self,libnbc "
+            "--mca coll_hcoll_enable 0 "
+            "--mca btl_vader_backing_directory /mnt/pmem/ompi-shm "
+            + self._VADER_TUNE_MCA[self._vader_tune] +
+            "--mca shmem mmap "
+            f"{workload_cmd}"
+        )
+
+    def generate_id_dict(self):
+        return {
+            "name": "osu-vader",
+            "benchmark": self._benchmark,
+            "category": self._category,
+            "num-processes": self._num_processes,
+            "iterations": self._iterations,
+            "vader-tune": self._vader_tune,
+        }
+
+
+class MPIGraph500HardwareBufferWrapper(MPINPBHardwareBufferWrapper):
+    """Graph500 reference BFS over the cxlbuf device.
+
+    Inherits ALL of MPINPBHardwareBufferWrapper's device machinery -- the pool
+    setup (_generate_device_setup), the cxlbuf MCA flags (_cxlbuf_mpirun), and
+    the outer boot/checkpoint script (generate_cmdline) -- exactly like
+    MPIOSUHardwareBufferWrapper. Only the working directory, the binary, the
+    "SCALE edgefactor" argv, and the SKIP_VALIDATION/NBFS env exports differ.
+    See MPIGraph500Wrapper for the ROI layout and the NBFS caveat.
+    """
+
+    def __init__(self, num_processes: int, workload: str = "graph500",
+                 scale: int = 16, edgefactor: int = 16, nbfs: int = 4,
+                 segment_size_mb: int = 16, device_backing: str = "devdax",
+                 host_mpsc: bool = False,
+                 mpsc_size_mb: int = 1, spsc_size_mb: int = 1):
+        # Bypass MPINPBWrapper's "<workload>.<size>.x" naming: init the base
+        # FS wrapper directly with the graph500 dir + binary, then set the
+        # device fields exactly as MPINPBHardwareBufferWrapper.__init__ would.
+        binary_name = MPIGraph500Wrapper._variant_translator[workload.lower()]
+        FSMPIWorkloadWrapper.__init__(
+            self, MPIGraph500Wrapper._G500_DIR, binary_name, num_processes
+        )
+        self._num_processes = num_processes
+        self._workload = workload.lower()
+        self._scale = scale
+        self._edgefactor = edgefactor
+        self._nbfs = nbfs
+        self._segment_size_mb = segment_size_mb
+        self._mpsc_size_mb = mpsc_size_mb
+        self._spsc_size_mb = spsc_size_mb
+        self._host_mpsc = host_mpsc
+        self._device_backing = device_backing
+        self._cxl_device_path = (
+            "/mnt/pmem/cxlpool" if device_backing == "fsdax" else "/dev/dax0.0"
+        )
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--num-processes", type=int, required=True)
+        parser.add_argument(
+            "--workload", type=str, default="graph500",
+            choices=MPIGraph500Wrapper._variant_translator.keys(),
+        )
+        parser.add_argument("--scale", type=int, required=True)
+        parser.add_argument("--edgefactor", type=int, default=16)
+        parser.add_argument("--nbfs", type=int, default=4)
+        parser.add_argument("--segment-size-mb", type=int, default=16)
+        parser.add_argument("--device-backing", type=str,
+                            choices=["devdax", "fsdax"], default="devdax")
+        parser.add_argument("--host-mpsc", action="store_true")
+        parser.add_argument("--mpsc-size-mb", type=int, default=1)
+        parser.add_argument("--spsc-size-mb", type=int, default=1)
+        p = parser.parse_args(args)
+        return [p.num_processes, p.workload, p.scale, p.edgefactor, p.nbfs,
+                p.segment_size_mb, p.device_backing, p.host_mpsc,
+                p.mpsc_size_mb, p.spsc_size_mb]
+
+    def _generate_cmdline(self):
+        return _graph500_env_exports(self._nbfs) + self._cxlbuf_mpirun(
+            f"./{self._binary_name} {self._scale} {self._edgefactor}"
+        )
+
+    def generate_id_dict(self):
+        return {
+            "name": "graph500-hwbuf",
+            "workload": self._workload,
+            "num-processes": self._num_processes,
+            "scale": self._scale,
+            "edgefactor": self._edgefactor,
+            "nbfs": self._nbfs,
+        }
+
+
+class MPIHPCGHardwareBufferWrapper(MPINPBHardwareBufferWrapper):
+    """HPCG over the cxlbuf device.
+
+    Inherits ALL of MPINPBHardwareBufferWrapper's device machinery -- the pool
+    setup (_generate_device_setup), the cxlbuf MCA flags (_cxlbuf_mpirun), and
+    the outer boot/checkpoint script (generate_cmdline) -- exactly like the
+    OSU and graph500 device wrappers. Only the working directory, the binary,
+    and the --nx/--ny/--nz/--rt argv differ. See _hpcg_workload_cmd for the
+    CLI-args rationale and dim/rt constraints; the measured region is one CG
+    set (checkpoint at its roi_begin, stop at its roi_end), with the
+    [HPCG-KERNELS] per-kernel sim-time line printed to board.terminal by rank
+    0 just before roi_end_.
+    """
+
+    _HPCG_DIR = "/home/gem5/workloads/hpcg/bin"
+
+    def __init__(self, num_processes: int, dim_x: int, dim_y: int,
+                 dim_z: int, seconds: int, segment_size_mb: int = 16,
+                 device_backing: str = "devdax", host_mpsc: bool = False,
+                 mpsc_size_mb: int = 1, spsc_size_mb: int = 1):
+        # Bypass MPINPBWrapper's "<workload>.<size>.x" naming: init the base
+        # FS wrapper directly with the HPCG dir + binary, then set the device
+        # fields exactly as MPINPBHardwareBufferWrapper.__init__ would.
+        FSMPIWorkloadWrapper.__init__(
+            self, self._HPCG_DIR, "xhpcg", num_processes
+        )
+        self._num_processes = num_processes
+        self._x = dim_x
+        self._y = dim_y
+        self._z = dim_z
+        self._secs = seconds
+        self._segment_size_mb = segment_size_mb
+        self._mpsc_size_mb = mpsc_size_mb
+        self._spsc_size_mb = spsc_size_mb
+        self._host_mpsc = host_mpsc
+        self._device_backing = device_backing
+        self._cxl_device_path = (
+            "/mnt/pmem/cxlpool" if device_backing == "fsdax" else "/dev/dax0.0"
+        )
+
+    @staticmethod
+    def parse_args(args):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--num-processes", type=int, required=True)
+        parser.add_argument("--dim-x", type=int, required=True)
+        parser.add_argument("--dim-y", type=int, required=True)
+        parser.add_argument("--dim-z", type=int, required=True)
+        parser.add_argument("--seconds", type=int, required=True)
+        parser.add_argument("--segment-size-mb", type=int, default=16)
+        parser.add_argument("--device-backing", type=str,
+                            choices=["devdax", "fsdax"], default="devdax")
+        parser.add_argument("--host-mpsc", action="store_true")
+        parser.add_argument("--mpsc-size-mb", type=int, default=1)
+        parser.add_argument("--spsc-size-mb", type=int, default=1)
+        p = parser.parse_args(args)
+        return [p.num_processes, p.dim_x, p.dim_y, p.dim_z, p.seconds,
+                p.segment_size_mb, p.device_backing, p.host_mpsc,
+                p.mpsc_size_mb, p.spsc_size_mb]
+
+    def _generate_cmdline(self):
+        return self._cxlbuf_mpirun(
+            _hpcg_workload_cmd(
+                self._binary_name, self._x, self._y, self._z, self._secs
+            )
+        )
+
+    def generate_id_dict(self):
+        return {
+            "name": "hpcg-hwbuf",
+            "num-processes": self._num_processes,
+            "dim-x": self._x,
+            "dim-y": self._y,
+            "dim-z": self._z,
+            "set-time": self._secs,
+        }

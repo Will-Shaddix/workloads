@@ -45,6 +45,13 @@ void roi_end_()
     region_end_("roi");
 }
 
+/* No gem5 stats under PAPI. */
+void roi_measure_begin_()
+{}
+
+void roi_measure_end_()
+{}
+
 void thread_init_()
 {
     PAPI_thread_init(pthread_self);
@@ -84,6 +91,16 @@ void roi_begin_() {
 void roi_end_()
 {
     m5_work_end(0,0);
+}
+
+void roi_measure_begin_()
+{
+    m5_reset_stats(0, 0);
+}
+
+void roi_measure_end_()
+{
+    m5_dump_stats(0, 0);
 }
 
 void thread_init_()
@@ -192,6 +209,16 @@ void roi_end_()
     m5_work_end_addr(0,0);
 }
 
+void roi_measure_begin_()
+{
+    m5_reset_stats_addr(0, 0);
+}
+
+void roi_measure_end_()
+{
+    m5_dump_stats_addr(0, 0);
+}
+
 void thread_init_()
 {}
 
@@ -226,6 +253,13 @@ void roi_end_(const char* region)
 {
     region_end_("roi");
 }
+
+/* No gem5 stats in the native build. */
+void roi_measure_begin_()
+{}
+
+void roi_measure_end_()
+{}
 
 void thread_init_()
 {}
