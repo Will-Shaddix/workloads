@@ -172,6 +172,20 @@ int main(int argc, char** argv) {
 			if (rank == 0) fprintf(stderr, "NBFS override: running %d BFS roots\n", num_bfs_roots);
 		}
 	}
+	/* G500_WARM_BFS=W: the first W roots inside the ROI are cache warm-up.
+	 * The checkpoint is taken at roi_begin_ (no caches in the take), so a
+	 * restore starts cold; after W roots every rank enters a barrier and rank 0
+	 * resets the stats (roi_measure_begin_), so the stats dumped at roi_end_
+	 * cover only roots W..NBFS-1. Unset/0 -> every root is measured. */
+	int num_warm_roots = 0;
+	if (getenv("G500_WARM_BFS")) {
+		num_warm_roots = atoi(getenv("G500_WARM_BFS"));
+		if (num_warm_roots < 0 || num_warm_roots >= num_bfs_roots) {
+			if (rank == 0) fprintf(stderr, "G500_WARM_BFS=%s must be in [0, %d) (NBFS roots); aborting\n", getenv("G500_WARM_BFS"), num_bfs_roots);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		if (rank == 0) fprintf(stderr, "G500_WARM_BFS: %d warm-up roots, %d measured\n", num_warm_roots, num_bfs_roots - num_warm_roots);
+	}
 	int64_t* bfs_roots = (int64_t*)xmalloc(num_bfs_roots * sizeof(int64_t));
 
 	double make_graph_start = MPI_Wtime();
@@ -364,11 +378,23 @@ int main(int argc, char** argv) {
 			validate_result(1,&tg, nlocalverts, bfs_roots[0], pred,shortest,NULL);
 		}
 
+		/* Root selection can find fewer roots than NBFS on small graphs. */
+		if (num_warm_roots >= num_bfs_roots) {
+			if (rank == 0) fprintf(stderr, "G500_WARM_BFS=%d leaves no measured root (%d roots found); aborting\n", num_warm_roots, num_bfs_roots);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+
 		roi_begin_();
 		annotate_synchronize_(1);
 
 		for (bfs_root_idx = 0; bfs_root_idx < num_bfs_roots; ++bfs_root_idx) {
 			int64_t root = bfs_roots[bfs_root_idx];
+
+			if (num_warm_roots > 0 && bfs_root_idx == num_warm_roots) {
+				/* Warm-up done (see G500_WARM_BFS above). */
+				MPI_Barrier(MPI_COMM_WORLD);
+				if (rank == 0) roi_measure_begin_();
+			}
 
 			if (rank == 0) fprintf(stderr, "Running BFS %d\n", bfs_root_idx);
 

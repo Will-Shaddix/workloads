@@ -1361,7 +1361,9 @@ ret b17c
 
 
 def _hpcg_workload_cmd(binary_name: str, nx: int, ny: int, nz: int,
-                       rt: int) -> str:
+                       rt: int, npx: Optional[int] = None,
+                       npy: Optional[int] = None,
+                       npz: Optional[int] = None) -> str:
     """xhpcg argv shared by the vader and cxlbuf HPCG wrappers.
 
     Geometry/runtime go on the COMMAND LINE (--nx/--ny/--nz/--rt), not via
@@ -1376,8 +1378,37 @@ def _hpcg_workload_cmd(binary_name: str, nx: int, ny: int, nz: int,
     quickPath: minimal pre-ROI validation/timing phases and exactly one timed
     CG set -- which is all the sim measures anyway (checkpoint at the set's
     roi_begin, stop at its roi_end).
+
+    npx/npy/npz force the PROCESS grid (init.cpp cparams); their product must
+    equal the rank count. Left out (None), HPCG factors the rank count itself.
     """
-    return f"./{binary_name} --nx={nx} --ny={ny} --nz={nz} --rt={rt}"
+    cmd = f"./{binary_name} --nx={nx} --ny={ny} --nz={nz} --rt={rt}"
+    for flag, value in (("npx", npx), ("npy", npy), ("npz", npz)):
+        if value is not None:
+            cmd += f" --{flag}={value}"
+    return cmd
+
+
+def _hpcg_env_exports(roi_warm: Optional[int]) -> str:
+    """Env knobs for the per-kernel HPCG binaries, exported in the readfile
+    shell before mpirun (local ranks inherit them, as with the graph500
+    knobs). main() reads HPCG_ROI_WARM when it arms the ROI, before the
+    checkpoint, so the value is baked into each take.
+
+    HPCG_ROI_WARM=W (hpcg/src/hpcg_roi.hpp): the checkpointed kernel call and
+    the next W-1 finest-level calls run as cache warm-up after a restore (the
+    take has no caches, so the restore starts cold); then a barrier, a stats
+    reset from rank 0, and the measured call. None exports nothing, which the
+    binary treats as W = 0: upstream behaviour, the first call is measured.
+    """
+    if roi_warm is None:
+        return ""
+    if roi_warm < 0:
+        raise ValueError(f"roi_warm must be >= 0, got {roi_warm}")
+    return (
+        "# HPCG knobs (see _hpcg_env_exports).\n"
+        f"export HPCG_ROI_WARM={roi_warm}\n"
+    )
 
 
 class HPCGWrapper(FSMPIWorkloadWrapper):
@@ -1422,6 +1453,14 @@ ret 21eec
         parser.add_argument(
             "--variant", type=str, default="ref", choices=["ref", "hov"]
         )
+        # Cache warm-up calls before the measured kernel call; see
+        # _hpcg_env_exports. Only the per-kernel binaries (--kernel) use it.
+        parser.add_argument("--roi-warm", type=int, default=None)
+        # Forced process grid (product = --num-processes); see
+        # _hpcg_workload_cmd.
+        parser.add_argument("--npx", type=int, default=None)
+        parser.add_argument("--npy", type=int, default=None)
+        parser.add_argument("--npz", type=int, default=None)
 
         parsed_args = parser.parse_args(args)
         return [
@@ -1432,6 +1471,10 @@ ret 21eec
             parsed_args.seconds,
             parsed_args.kernel,
             WorkloadVariant(parsed_args.variant),
+            parsed_args.roi_warm,
+            parsed_args.npx,
+            parsed_args.npy,
+            parsed_args.npz,
         ]
 
     def __init__(
@@ -1443,7 +1486,26 @@ ret 21eec
         seconds: int,
         kernel: Optional[str] = None,
         variant: WorkloadVariant = WorkloadVariant.REF,
+        roi_warm: Optional[int] = None,
+        npx: Optional[int] = None,
+        npy: Optional[int] = None,
+        npz: Optional[int] = None,
     ):
+        if roi_warm is not None and kernel is None:
+            raise ValueError(
+                "roi_warm needs a per-kernel binary (kernel=...): the warm-up "
+                "is implemented in hpcg_roi.hpp"
+            )
+        _hpcg_env_exports(roi_warm)  # validates roi_warm at construction
+        grid = (npx, npy, npz)
+        if any(n is not None for n in grid):
+            if any(n is None for n in grid):
+                raise ValueError("give all of npx, npy, npz or none of them")
+            if npx * npy * npz != num_processes:
+                raise ValueError(
+                    f"npx*npy*npz = {npx * npy * npz} != num_processes "
+                    f"= {num_processes}"
+                )
         binary_name = (
             f"xhpcg_{kernel.lower()}_{variant.value}_gem5fs"
             if kernel is not None
@@ -1458,14 +1520,17 @@ ret 21eec
         self._secs = seconds
         self._kernel = kernel
         self._variant = variant
+        self._roi_warm = roi_warm
+        self._grid = grid
 
     def _generate_cmdline(self):
         # See _hpcg_workload_cmd for why CLI args replace hpcg.dat and the
         # dim/rt constraints.
-        return _mpirun_command_template.format(
+        return _hpcg_env_exports(self._roi_warm) + _mpirun_command_template.format(
             num_processes=self._num_processes,
             workload_cmd=_hpcg_workload_cmd(
-                self._binary_name, self._x, self._y, self._z, self._secs
+                self._binary_name, self._x, self._y, self._z, self._secs,
+                *self._grid,
             ),
         )
 
@@ -1481,6 +1546,11 @@ ret 21eec
         if self._kernel is not None:
             d["kernel"] = self._kernel
             d["variant"] = self._variant.value
+        # Only when set, so ids of runs without them are unchanged.
+        if self._roi_warm is not None:
+            d["roi-warm"] = self._roi_warm
+        if self._grid[0] is not None:
+            d["process-grid"] = "x".join(str(n) for n in self._grid)
         return d
 
     def needs_hov_mem(self) -> bool:
@@ -1800,7 +1870,7 @@ class MPINPBWrapper(FSMPIWorkloadWrapper):
 # system-built binary exactly as the NPB device runs already do.
 
 
-def _graph500_env_exports(nbfs: int) -> str:
+def _graph500_env_exports(nbfs: int, warm_bfs: Optional[int] = None) -> str:
     """Env knobs shared by the vader and cxlbuf graph500 wrappers. Exported in
     the readfile shell before mpirun; all ranks are LOCAL (one OS), so mpirun's
     forked children inherit them -- same mechanism MMAP_DONE_PATH already uses.
@@ -1811,12 +1881,22 @@ def _graph500_env_exports(nbfs: int) -> str:
     simulate). NBFS is honored ONLY by binaries built with the NBFS patch in
     workloads/graph500-graph500-3.0.0/src/main.c -- a stock binary silently
     runs all 64 roots, so check "Running BFS" lines in board.terminal.
+
+    G500_WARM_BFS=W (also main.c): the first W roots inside the ROI are cache
+    warm-up after a restore (the take has no caches); then a barrier and a
+    stats reset from rank 0, so the final stats cover roots W..NBFS-1. main.c
+    aborts at startup unless 0 <= W < NBFS. None exports nothing (W = 0).
     """
-    return (
+    exports = (
         "# Graph500 knobs (see _graph500_env_exports).\n"
         "export SKIP_VALIDATION=1\n"
         f"export NBFS={nbfs}\n"
     )
+    if warm_bfs is not None:
+        if not 0 <= warm_bfs < nbfs:
+            raise ValueError(f"warm_bfs must be in [0, nbfs={nbfs}), got {warm_bfs}")
+        exports += f"export G500_WARM_BFS={warm_bfs}\n"
+    return exports
 
 
 class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
@@ -1863,15 +1943,19 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
         _add_mpi_args(parser)
         parser.add_argument("--vader-tune", type=str, default=None,
                             choices=list(_VADER_TUNE_MCA))
+        # Cache warm-up roots inside the ROI; see _graph500_env_exports.
+        parser.add_argument("--warm-bfs", type=int, default=None)
         p = parser.parse_args(args)
         return [p.num_processes, p.workload, p.scale, p.edgefactor, p.nbfs,
-                p.mpi, p.cmpi_cell_size, p.cmpi_dax_size, p.vader_tune]
+                p.mpi, p.cmpi_cell_size, p.cmpi_dax_size, p.vader_tune,
+                p.warm_bfs]
 
     def __init__(self, num_processes: int, workload: str = "graph500",
                  scale: int = 16, edgefactor: int = 16, nbfs: int = 4,
                  mpi: str = "vader", cmpi_cell_size: int = 0,
                  cmpi_dax_size: Optional[str] = None,
-                 vader_tune: Optional[str] = None):
+                 vader_tune: Optional[str] = None,
+                 warm_bfs: Optional[int] = None):
         binary_name = MPIGraph500Wrapper._variant_translator[workload.lower()]
         if mpi not in _MPI_CHOICES:
             raise ValueError(f"mpi must be one of {_MPI_CHOICES}, got {mpi!r}")
@@ -1888,23 +1972,23 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
             raise ValueError(f"vader_tune={vader_tune!r} only applies to mpi=vader")
         # None keeps the legacy launch line (_mpirun_command_template).
         self._vader_tune = vader_tune
+        # Validated by _graph500_env_exports; fail at construction, not launch.
+        self._warm_bfs = warm_bfs
+        _graph500_env_exports(nbfs, warm_bfs)
 
     def _generate_cmdline(self):
         workload_cmd = f"./{self._binary_name} {self._scale} {self._edgefactor}"
+        exports = _graph500_env_exports(self._nbfs, self._warm_bfs)
         if self._mpi == "cmpi":
             # hydra forwards the exported NBFS/SKIP_VALIDATION to every rank.
-            return (_graph500_env_exports(self._nbfs)
-                    + self._cmpi_mpiexec(workload_cmd))
+            return exports + self._cmpi_mpiexec(workload_cmd)
         if self._vader_tune is not None:
-            return (_graph500_env_exports(self._nbfs)
+            return (exports
                     + _vader_mpirun_command(self._num_processes, workload_cmd,
                                             self._vader_tune,
                                             self._pmix_mca_prefix()))
-        return (
-            _graph500_env_exports(self._nbfs)
-            + _mpirun_command_template.format(
-                num_processes=self._num_processes, workload_cmd=workload_cmd
-            )
+        return exports + _mpirun_command_template.format(
+            num_processes=self._num_processes, workload_cmd=workload_cmd
         )
 
     def generate_id_dict(self):
@@ -1916,6 +2000,7 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
             "edgefactor": self._edgefactor,
             "nbfs": self._nbfs,
             **({"vader-tune": self._vader_tune} if self._vader_tune else {}),
+            **({"warm-bfs": self._warm_bfs} if self._warm_bfs is not None else {}),
             **self._mpi_id_dict(),
         }
 

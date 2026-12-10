@@ -12,8 +12,8 @@
 	branch = main
 [submodule "hpcg"]
 	path = hpcg
-	url = https://github.com/mahyarsamani/hpcg.git
-	branch = master
+	url = https://github.com/Will-Shaddix/hpcg.git
+	branch = sc27-roi-warm
 [submodule "annotate/papi"]
 	path = annotate/papi
 	url = https://github.com/mahyarsamani/papi.git
