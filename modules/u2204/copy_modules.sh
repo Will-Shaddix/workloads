@@ -37,7 +37,8 @@ mkdir -p files
 # Copy files from the container to the host
 docker cp $CONTAINER_NAME:/workspace/linux-5.15.0/vmlinux files/
 
-docker cp $CONTAINER_NAME:/workspace/output/lib/modules/5.15.193 files/
+# docker cp $CONTAINER_NAME:/workspace/output/lib/modules/5.15.193 files/
+docker cp $CONTAINER_NAME:/workspace/output/lib/modules/. files/
 
 # Stop and remove the container after the copy operation
 echo "Stopping and removing the container..."

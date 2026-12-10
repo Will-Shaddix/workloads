@@ -192,15 +192,25 @@ if [ "$BUILD_CMPI" = "1" ]; then
     # iqueue cells) through cxl_shm.c on the DAX device. The cMPI README's
     # MPICHLIB_CFLAGS (-march=native -mclflushopt) are x86-only; -march=native
     # here would also target the packer host CPU rather than the gem5 core.
+    # MPICHLIB_CFLAGS=-O3 is NOT redundant with --enable-fast=O3: MPICH appends
+    # the enable-fast -O level to CFLAGS only after the src/mpl and romio
+    # subconfigures have run, so without it MPL (which holds cxl_shm.c: the
+    # flush loops, NT load/store and locks the eager path calls per message)
+    # is compiled with no -O at all, i.e. -O0.
     ./configure --prefix="$CMPI_PREFIX" \
         --with-device=ch4:ofi \
         --with-libfabric=embedded \
         --with-shared-memory=cxl \
-        --enable-fast=O3,ndebug
+        --enable-fast=O3,ndebug \
+        MPICHLIB_CFLAGS="-O3"
     # A typo'd or ignored --with-shared-memory silently falls back to stock
     # mmap shm, which would still build and run -- just not as cMPI.
     if ! grep -q "define MPL_USE_CXL_SHM 1" src/mpl/include/mplconfig.h; then
         echo "FATAL: cMPI configured without CXL shm (MPL_USE_CXL_SHM unset) -- aborting image build" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^CFLAGS = .*-O3' src/mpl/Makefile; then
+        echo "FATAL: cMPI's MPL is not built with -O3 (MPICHLIB_CFLAGS lost) -- aborting image build" >&2
         exit 1
     fi
     make -j"$(nproc)"
@@ -211,6 +221,12 @@ if [ "$BUILD_CMPI" = "1" ]; then
             exit 1
         fi
     done
+    # The run scripts set CXL_SHM_SKIP_INIT_OPEN_FLUSH=1; a cMPI tree without
+    # the init-only skip would silently ignore it (64-rank takes take days).
+    if ! grep -q "CXL_SHM_SKIP_INIT_OPEN_FLUSH" "$CMPI_PREFIX/lib/libmpi.so"; then
+        echo "FATAL: cMPI lacks the init open-flush skip (stale ../../cMPI/mpich upload?) -- aborting image build" >&2
+        exit 1
+    fi
     cd ..
 
     echo "building OSU against cMPI"
@@ -271,7 +287,26 @@ if [ "$BUILD_CMPI" = "1" ]; then
         fi
     done
     cd ..
-    echo "cMPI: $CMPI_PREFIX + OSU/NPB (-cmpi trees) built and verified"
+
+    echo "building graph500 against cMPI"
+    # Sibling tree like the OSU/NPB builds above; src/../../annotate still
+    # resolves to workloads/annotate. The binary must carry the NBFS patch
+    # (copied with the tree) and load cMPI's libmpi via MPICH's RUNPATH.
+    rm -rf graph500-graph500-3.0.0-cmpi
+    cp -a graph500-graph500-3.0.0 graph500-graph500-3.0.0-cmpi
+    cd graph500-graph500-3.0.0-cmpi/src
+    make clean >/dev/null 2>&1 || true
+    make MPICC="$CMPI_PREFIX/bin/mpicc" -j"$(nproc)"
+    if [ ! -x graph500_reference_bfs ]; then
+        echo "FATAL: cMPI graph500_reference_bfs did not build -- aborting image build" >&2
+        exit 1
+    fi
+    if ! ldd graph500_reference_bfs | grep -q "$CMPI_PREFIX/lib/libmpi"; then
+        echo "FATAL: cMPI graph500 does not load $CMPI_PREFIX/lib/libmpi -- aborting image build" >&2
+        exit 1
+    fi
+    cd ../..
+    echo "cMPI: $CMPI_PREFIX + OSU/NPB/graph500 (-cmpi trees) built and verified"
 else
     echo "BUILD_CMPI=0 -> skipping cMPI"
 fi

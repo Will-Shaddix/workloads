@@ -67,6 +67,7 @@ RUN cd /workspace/linux-5.15.0 && \
     cd .. && \
     # make defconfig && \
     make ARCH=arm64 defconfig && \
+    ./scripts/config --set-val CONFIG_NODES_SHIFT 6 && \
     # Enable PMEM/DAX/FS-DAX related options (built-in or modules) on top of defconfig.
     # NOTE: These options only take effect if the corresponding drivers/filesystems are present in this kernel tree.
     ./scripts/config --disable CONFIG_SECURITY_SELINUX && \
@@ -137,6 +138,18 @@ RUN KREL_BUILT="$(make -sC /workspace/linux-5.15.0 ARCH=arm64 kernelrelease)" &&
     rm -rf /workspace/output/lib/modules/"${KREL_BUILT}"/build \
            /workspace/output/lib/modules/"${KREL_BUILT}"/source
 
+# Build + install the cxl_mpsc host-MPSC pool driver (source lives in this
+# build context; see docs/cacheable_mpsc_plan.md phase 2)
+COPY cxl_mpsc /workspace/cxl_mpsc
+RUN KREL_BUILT="$(make -sC /workspace/linux-5.15.0 ARCH=arm64 kernelrelease)" && \
+    cd /workspace/cxl_mpsc && \
+    make -C /workspace/linux-5.15.0 ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} M=$PWD modules && \
+    make -C /workspace/linux-5.15.0 ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} M=$PWD \
+        INSTALL_MOD_PATH=/workspace/output INSTALL_MOD_DIR=extra/gem5 modules_install && \
+    depmod -b /workspace/output "${KREL_BUILT}" && \
+    rm -rf /workspace/output/lib/modules/"${KREL_BUILT}"/build \
+           /workspace/output/lib/modules/"${KREL_BUILT}"/source
+
 # # Build + install module for the running headers KREL into /workspace/output
 # RUN mkdir -p /workspace/output && \
 #     cd gem5/util/gem5_bridge && \
@@ -153,8 +166,5 @@ RUN KREL_BUILT="$(make -sC /workspace/linux-5.15.0 ARCH=arm64 kernelrelease)" &&
 
 # RUN cd gem5/util/gem5_bridge && \
 #     make KMAKEDIR=/workspace/linux-5.15.0 INSTALL_MOD_PATH=/workspace/output build install
-
-RUN cd /workspace/output/lib/modules/5.15.193 && \
-    rm -rf build source
 
 CMD ["/bin/bash"]

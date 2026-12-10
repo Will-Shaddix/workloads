@@ -399,6 +399,12 @@ top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 AM_CPPFLAGS = -I$(abs_top_srcdir)/c/util -I$(abs_top_builddir)/c/util \
 	$(am__append_3)
+ROI_DIR = $(abs_top_srcdir)/../annotate
+@OPENACC_TRUE@AM_CFLAGS = -acc -ta=tesla:nordc
+AM_CFLAGS = -DGEM5FS -I$(ROI_DIR)/include -I$(ROI_DIR)/gem5/include
+@EMBEDDED_BUILD_TRUE@AM_LDFLAGS = $(am__append_4) \
+@EMBEDDED_BUILD_TRUE@	$(top_builddir)/../lib/lib@MPILIBNAME@.la
+AM_LDFLAGS = -L$(ROI_DIR)/gem5/lib/arm -lm5 $(am__append_4)
 NVCFLAGS = -cuda -maxrregcount 32 -ccbin $(CXX) $(NVCCFLAGS)
 SUFFIXES = .cu .cpp
 UTILITIES = $(top_srcdir)/c/util/omb_general_util.c \
@@ -418,9 +424,6 @@ UTILITIES = $(top_srcdir)/c/util/omb_general_util.c \
 @CUDA_KERNELS_TRUE@CLEANFILES = $(top_srcdir)/c/util/kernel.cpp
 @BUILD_USE_PGI_TRUE@@CUDA_KERNELS_TRUE@AM_CXXFLAGS = --nvcchost --no_preincludes
 @OPENACC_TRUE@AM_CXXFLAGS = -acc -ta=tesla:nordc
-@EMBEDDED_BUILD_TRUE@AM_LDFLAGS = $(am__append_4) \
-@EMBEDDED_BUILD_TRUE@	$(top_builddir)/../lib/lib@MPILIBNAME@.la
-@OPENACC_TRUE@AM_CFLAGS = -acc -ta=tesla:nordc
 standarddir = $(pkglibexecdir)/mpi/pt2pt
 osu_bw_SOURCES = $(top_srcdir)/c/mpi/mpi_exec_main.c
 osu_bw_CFLAGS = $(AM_CFLAGS) -DOMB_ENTRY_SYM=omb_entry_osu_bw -include $(top_srcdir)/c/mpi/pt2pt/omb_standard_defs.h -DOMB_NAME_osu_bw  

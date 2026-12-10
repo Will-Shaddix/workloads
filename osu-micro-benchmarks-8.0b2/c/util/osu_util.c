@@ -441,6 +441,12 @@ static int set_message_size(char *val_str)
 
     /* We just have a single value, so setting max */
     if (0 == ccount) {
+        /* BUGFIX: token was used uninitialized here -- strsep(&token, ...)
+         * dereferenced garbage, so `-m 65536` set max_message_size to junk/0
+         * and the size range became empty (min > max), leaving the benchmark
+         * with zero data rows. Initialize token from the input first, exactly
+         * like the colon branch below does with optarg. */
+        freeme = token = strdup(val_str);
         /* check if an exponent was provided */
         subtoken = strsep(&token, "^");
         if (NULL == token) {
@@ -449,6 +455,7 @@ static int set_message_size(char *val_str)
             retval = set_max_message_size(
                 (long long)pow(atoi(subtoken), atoi(token)));
         }
+        free(freeme);
     }
     /* We have at least one colon */
     else {

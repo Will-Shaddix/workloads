@@ -29,6 +29,113 @@ _mpirun_command_template = (
     "--noprefix {workload_cmd}"
 )
 
+# vader transport-tuning flags (see MPIOSUWrapper._VADER_TUNE_MCA for what each
+# mode does). Shared by the OSU, NPB and graph500 vader wrappers.
+_VADER_TUNE_MCA = {
+    "default": "",
+    "no-fbox": "--mca btl_vader_fbox_max 0 ",
+    "no-rndv": "--mca btl_vader_single_copy_mechanism none ",
+    "emulated": "--mca btl_vader_single_copy_mechanism emulated ",
+}
+
+
+def _vader_mpirun_command(num_processes: int, workload_cmd: str,
+                          vader_tune: str, pmix_prefix: str) -> str:
+    """vader launch line matching the OSU vader and cxlbuf (HACXL) runs: one
+    rank per core (--bind-to core), ob1, point-to-point collectives, and the
+    vader segment on the pool (/mnt/pmem). The NPB/graph500 wrappers use it
+    when given a vader_tune; without one they keep _mpirun_command_template,
+    which binds nothing explicitly (OpenMPI then binds >2 ranks to the socket,
+    so ranks may move between simulated hosts)."""
+    if vader_tune not in _VADER_TUNE_MCA:
+        raise ValueError(f"vader_tune must be one of {list(_VADER_TUNE_MCA)}, "
+                         f"got {vader_tune!r}")
+    return (
+        pmix_prefix +
+        f"mpirun -np {num_processes} --allow-run-as-root --noprefix "
+        "--bind-to core "
+        "--mca btl self,vader "
+        "--mca pml ob1 "
+        "--mca coll basic,self,libnbc "
+        "--mca coll_hcoll_enable 0 "
+        "--mca btl_vader_backing_directory /mnt/pmem/ompi-shm "
+        + _VADER_TUNE_MCA[vader_tune] +
+        "--mca shmem mmap "
+        f"{workload_cmd}"
+    )
+
+# MPI stacks the baseline (non-device) MPI wrappers can launch with. "vader" is
+# the system OpenMPI over the vader BTL; "cmpi" is cMPI (MPICH 4.2.3 + CXL
+# shared memory), built into the image under _CMPI_PREFIX with OSU/NPB rebuilt
+# against it in *-cmpi sibling trees (MPICH and OpenMPI are not ABI
+# compatible). See docs/cmpi_image_setup.md. HACXL is the separate
+# *HardwareBuffer* wrappers.
+_MPI_CHOICES = ("vader", "cmpi")
+_CMPI_PREFIX = "/home/gem5/workloads/cmpi/build-output"
+# cMPI mmaps the pool as a devdax char device (CXL_SHM_DAX_PATH); needs a
+# --pool-as-devdax boot, like the HACXL devdax runs.
+_CMPI_DAX_PATH = "/dev/dax0.0"
+# MPICH collectives cMPI must not use on the non-coherent pool (see
+# _cmpi_mpiexec_command).
+_CMPI_PT2PT_COLLS = "".join(
+    f"-genv MPIR_CVAR_{c}_POSIX_INTRA_ALGORITHM mpir "
+    for c in ("BCAST", "REDUCE", "ALLREDUCE", "BARRIER", "IBCAST", "IREDUCE"))
+
+
+def _cmpi_mpiexec_command(num_processes: int, workload_cmd: str,
+                          cell_size: int = 0,
+                          dax_size: Optional[str] = None) -> str:
+    """cMPI launch line. Uses cMPI's own hydra mpiexec (never the system
+    OpenMPI mpirun), binds to cores like the vader runs, and forwards the
+    environment to all ranks (hydra's default).
+
+    cell_size sets MPIR_CVAR_CH4_SHM_POSIX_IQUEUE_CELL_SIZE (0 = cMPI's 16 KB
+    default; the cMPI paper sweeps 32/64/128 KB). dax_size sets
+    CXL_SHM_DAX_SIZE; it bounds the region cMPI's MPI_Finalize zeroes and
+    flushes, which only matters if the sim runs past roi_end. None = the whole
+    device, using the size the pool setup read into $CMPI_DAX_BYTES (the
+    image's cxl_shm.c only checks /sys/bus/dax, so on this kernel it would
+    otherwise map its 32 GB default). FI_PROVIDER/FI_TCP_IFACE match cMPI's
+    run configs: the ch4:ofi netmod still initializes, and the guest only has
+    loopback.
+
+    CXL_SHM_SKIP_INIT_OPEN_FLUSH=1 skips cxl_shm_open_obj's whole-segment
+    flush for MPI_Init's segments only (cmpi-v4 image on; older images ignore
+    it). Those opens happen in the cache-less atomic take, where the flush
+    cannot change memory, but cost N-1 ranks x 2 opens x the N^2 cell slab
+    (4.3 GB at 64 ranks). cxl_shm.c re-enables the flush when MPI_Init returns.
+
+    _CMPI_PT2PT_COLLS forces MPICH's point-to-point collectives (MPIR). MPICH
+    groups ranks into nodes by hostname, and under our single OS every rank
+    shares one, so after 5 node-level Bcast/Reduce/Allreduce/Barrier calls it
+    switches to its posix release_gather collectives. Those poll flags in cMPI's
+    CXL segment with plain atomics and no flushes, so on the non-coherent pool a
+    rank spins on a stale cached flag forever (IS and graph500 hung). A real
+    one-rank-per-host cMPI run never shares those flags across hosts. vader and
+    HACXL use OpenMPI's pt2pt collectives (coll basic) too. Read at MPI_Init, so
+    checkpoints taken without it keep release_gather.
+    """
+    cell_arg = (
+        f"-genv MPIR_CVAR_CH4_SHM_POSIX_IQUEUE_CELL_SIZE {cell_size} "
+        if cell_size else ""
+    )
+    size_env = f"CXL_SHM_DAX_SIZE={dax_size or '${CMPI_DAX_BYTES}'} "
+    return (
+        f"CXL_SHM_DAX_PATH={_CMPI_DAX_PATH} {size_env}"
+        "CXL_SHM_SKIP_INIT_OPEN_FLUSH=1 "
+        "FI_PROVIDER=tcp FI_TCP_IFACE=lo "
+        f"{_CMPI_PREFIX}/bin/mpiexec -n {num_processes} -bind-to core "
+        f"{_CMPI_PT2PT_COLLS}{cell_arg}{workload_cmd}"
+    )
+
+
+def _add_mpi_args(parser: argparse.ArgumentParser) -> None:
+    """--mpi / --cmpi-* arguments shared by the wrappers that can run cMPI."""
+    parser.add_argument("--mpi", type=str, default="vader",
+                        choices=_MPI_CHOICES)
+    parser.add_argument("--cmpi-cell-size", type=int, default=0)
+    parser.add_argument("--cmpi-dax-size", type=str, default=None)
+
 
 def get_outdir():
     return Path(m5_options.outdir)
@@ -562,19 +669,8 @@ class FSWorkloadWrapper:
             "echo $PASS | sudo -S ip link set lo up\n"
             "# 3. Check if any other interfaces exist (eth0, etc.)\n"
             "ip link show\n"
-            "# Build fsdax device\n"
-            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
-            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax || true'\n"
-            "# Verify DAX flag (reading usually doesn't require root)\n"
-            "echo 12345 | sudo -S sh -c 'ls -l /sys/block/pmem0/queue/dax || true'\n"
-            "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
-            "echo 12345 | sudo -S sh -c 'mkfs.ext4 -F /dev/pmem0 || true'\n"
-            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem || true'\n"
-            "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem || true'\n"
-            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem/ompi-shm || true'\n"
-            "echo 12345 | sudo -S sh -c 'chown gem5:gem5 /mnt/pmem/ompi-shm || true'\n"
-            "echo 12345 | sudo -S sh -c 'chmod 777 /mnt/pmem/ompi-shm || true'\n"
-            "# DEDDALLIW\n"
+            + self._generate_pool_setup()
+            + "# DEDDALLIW\n"
             "# Disabling ASLR.\n"
             'echo "12345" | sudo -S sysctl -w kernel.randomize_va_space=0\n\n'
             'echo "12345" | sudo -S cat /sys/devices/system/node/node*/distance\n'
@@ -642,6 +738,24 @@ class FSWorkloadWrapper:
             "wait\n"
         )
 
+    def _generate_pool_setup(self):
+        """Guest commands that prepare the memory pool: an fsdax namespace
+        mounted at /mnt/pmem, holding vader's backing directory."""
+        return (
+            "# Build fsdax device\n"
+            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m fsdax || true'\n"
+            "# Verify DAX flag (reading usually doesn't require root)\n"
+            "echo 12345 | sudo -S sh -c 'ls -l /sys/block/pmem0/queue/dax || true'\n"
+            "echo 12345 | sudo -S sh -c 'cat /sys/block/pmem0/queue/dax || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkfs.ext4 -F /dev/pmem0 || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem || true'\n"
+            "echo 12345 | sudo -S sh -c 'mount -o dax /dev/pmem0 /mnt/pmem || true'\n"
+            "echo 12345 | sudo -S sh -c 'mkdir -p /mnt/pmem/ompi-shm || true'\n"
+            "echo 12345 | sudo -S sh -c 'chown gem5:gem5 /mnt/pmem/ompi-shm || true'\n"
+            "echo 12345 | sudo -S sh -c 'chmod 777 /mnt/pmem/ompi-shm || true'\n"
+        )
+
     def _generate_cmdline(self):
         raise NotImplementedError
 
@@ -706,8 +820,54 @@ class FSMPIWorkloadWrapper(FSWorkloadWrapper):
         binary_name: str,
         num_processes: int,
         num_regions_to_skip: int = 0,
+        mpi: str = "vader",
+        cmpi_cell_size: int = 0,
+        cmpi_dax_size: Optional[str] = None,
     ):
         super().__init__(cwd, binary_name, num_processes, num_regions_to_skip)
+        if mpi not in _MPI_CHOICES:
+            raise ValueError(f"mpi must be one of {_MPI_CHOICES}, got {mpi!r}")
+        # Which MPI stack the baseline wrappers launch (see _MPI_CHOICES).
+        # Subclasses that support cMPI pick their cwd and launch line from it.
+        self._mpi = mpi
+        self._cmpi_cell_size = cmpi_cell_size
+        self._cmpi_dax_size = cmpi_dax_size
+
+    def _generate_pool_setup(self):
+        if self._mpi != "cmpi":
+            return super()._generate_pool_setup()
+        # Same devdax namespace as the HACXL devdax runs (see
+        # MPINPBHardwareBufferWrapper._generate_device_setup).
+        return (
+            "# Build devdax device for cMPI (cxl_shm.c mmaps /dev/dax0.0).\n"
+            "echo 12345 | sudo -S sh -c 'mount -o remount,rw /'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl create-namespace -f -e namespace0.0 -m devdax --map=mem --align=2m'\n"
+            f"echo 12345 | sudo -S sh -c 'chmod 666 {_CMPI_DAX_PATH} || true'\n"
+            "echo 'devdax setup:'\n"
+            "echo 12345 | sudo -S sh -c 'ndctl list || true'\n"
+            "echo 12345 | sudo -S sh -c 'ls -l /dev/dax* || true'\n"
+            "# Device size for CXL_SHM_DAX_SIZE (see _cmpi_mpiexec_command). The\n"
+            "# dax bus and the dax_pmem_compat class put it in different places.\n"
+            "ls -d /sys/bus/dax/devices/dax0.0 /sys/class/dax/dax0.0 2>&1\n"
+            "CMPI_DAX_BYTES=$(cat /sys/bus/dax/devices/dax0.0/size "
+            "/sys/class/dax/dax0.0/size 2>/dev/null | head -1)\n"
+            'echo "cMPI devdax size: ${CMPI_DAX_BYTES:-unknown}"\n'
+        )
+
+    def _cmpi_mpiexec(self, workload_cmd: str) -> str:
+        return _cmpi_mpiexec_command(
+            self._num_processes, workload_cmd,
+            self._cmpi_cell_size, self._cmpi_dax_size,
+        )
+
+    def _mpi_id_dict(self):
+        """Extra id fields for non-default MPI stacks (vader ids unchanged)."""
+        if self._mpi == "vader":
+            return {}
+        ret = {"mpi": self._mpi}
+        if self._cmpi_cell_size:
+            ret["cmpi-cell-size"] = self._cmpi_cell_size
+        return ret
 
     @staticmethod
     def _pmix_mca_prefix():
@@ -1307,31 +1467,61 @@ class NPBWrapper(FSWorkloadWrapper):
 
 
 class MPINPBWrapper(FSMPIWorkloadWrapper):
+    # Binaries per MPI stack: the cMPI build lives in a sibling tree.
+    _NPB_BIN_DIRS = {
+        "vader": "/home/gem5/workloads/NPB3.4-MPI/bin",
+        "cmpi": "/home/gem5/workloads/NPB3.4-MPI-cmpi/bin",
+    }
+
     @staticmethod
     def parse_args(args):
         parser = argparse.ArgumentParser()
         parser.add_argument("--num-processes", type=int, required=True)
         parser.add_argument("--workload", type=str, required=True)
         parser.add_argument("--size", type=str, required=True)
+        _add_mpi_args(parser)
+        parser.add_argument("--vader-tune", type=str, default=None,
+                            choices=list(_VADER_TUNE_MCA))
 
         parsed_args = parser.parse_args(args)
         return [
             parsed_args.num_processes,
             parsed_args.workload,
             parsed_args.size,
+            parsed_args.mpi,
+            parsed_args.cmpi_cell_size,
+            parsed_args.cmpi_dax_size,
+            parsed_args.vader_tune,
         ]
 
-    def __init__(self, num_processes: int, workload: str, size: str):
+    def __init__(self, num_processes: int, workload: str, size: str,
+                 mpi: str = "vader", cmpi_cell_size: int = 0,
+                 cmpi_dax_size: Optional[str] = None,
+                 vader_tune: Optional[str] = None):
         binary_name = f"{workload.lower()}.{size.upper()}.x"
+        if mpi not in _MPI_CHOICES:
+            raise ValueError(f"mpi must be one of {_MPI_CHOICES}, got {mpi!r}")
         super().__init__(
-            "/home/gem5/workloads/NPB3.4-MPI/bin", binary_name, num_processes
+            self._NPB_BIN_DIRS[mpi], binary_name, num_processes,
+            mpi=mpi, cmpi_cell_size=cmpi_cell_size,
+            cmpi_dax_size=cmpi_dax_size,
         )
         self._num_processes = num_processes
         self._workload = workload.lower()
         self._size = size.upper()
+        if vader_tune is not None and mpi != "vader":
+            raise ValueError(f"vader_tune={vader_tune!r} only applies to mpi=vader")
+        # None keeps the legacy launch line (_mpirun_command_template).
+        self._vader_tune = vader_tune
 
     def _generate_cmdline(self):
         workload_cmd = f"./{self._binary_name}"
+        if self._mpi == "cmpi":
+            return self._cmpi_mpiexec(workload_cmd)
+        if self._vader_tune is not None:
+            return _vader_mpirun_command(self._num_processes, workload_cmd,
+                                         self._vader_tune,
+                                         self._pmix_mca_prefix())
         return _mpirun_command_template.format(
             num_processes=self._num_processes, workload_cmd=workload_cmd
         )
@@ -1342,6 +1532,8 @@ class MPINPBWrapper(FSMPIWorkloadWrapper):
             "num-processes": self._num_processes,
             "workload": self._workload,
             "size": self._size,
+            **({"vader-tune": self._vader_tune} if self._vader_tune else {}),
+            **self._mpi_id_dict(),
         }
 
 
@@ -1396,6 +1588,11 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
     """
 
     _G500_DIR = "/home/gem5/workloads/graph500-graph500-3.0.0/src"
+    # Binaries per MPI stack: the cMPI build lives in a sibling tree.
+    _G500_DIRS = {
+        "vader": _G500_DIR,
+        "cmpi": "/home/gem5/workloads/graph500-graph500-3.0.0-cmpi/src",
+    }
     # Workload-name -> binary. roi_begin_/roi_end_ only bracket the BFS
     # kernel, so the sssp/custom variants still measure BFS unless main.c
     # grows more annotations; reference_bfs is the default experiment.
@@ -1417,20 +1614,46 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
         parser.add_argument("--scale", type=int, required=True)
         parser.add_argument("--edgefactor", type=int, default=16)
         parser.add_argument("--nbfs", type=int, default=4)
+        _add_mpi_args(parser)
+        parser.add_argument("--vader-tune", type=str, default=None,
+                            choices=list(_VADER_TUNE_MCA))
         p = parser.parse_args(args)
-        return [p.num_processes, p.workload, p.scale, p.edgefactor, p.nbfs]
+        return [p.num_processes, p.workload, p.scale, p.edgefactor, p.nbfs,
+                p.mpi, p.cmpi_cell_size, p.cmpi_dax_size, p.vader_tune]
 
     def __init__(self, num_processes: int, workload: str = "graph500",
-                 scale: int = 16, edgefactor: int = 16, nbfs: int = 4):
+                 scale: int = 16, edgefactor: int = 16, nbfs: int = 4,
+                 mpi: str = "vader", cmpi_cell_size: int = 0,
+                 cmpi_dax_size: Optional[str] = None,
+                 vader_tune: Optional[str] = None):
         binary_name = MPIGraph500Wrapper._variant_translator[workload.lower()]
-        super().__init__(self._G500_DIR, binary_name, num_processes)
+        if mpi not in _MPI_CHOICES:
+            raise ValueError(f"mpi must be one of {_MPI_CHOICES}, got {mpi!r}")
+        super().__init__(
+            self._G500_DIRS[mpi], binary_name, num_processes,
+            mpi=mpi, cmpi_cell_size=cmpi_cell_size,
+            cmpi_dax_size=cmpi_dax_size,
+        )
         self._workload = workload.lower()
         self._scale = scale
         self._edgefactor = edgefactor
         self._nbfs = nbfs
+        if vader_tune is not None and mpi != "vader":
+            raise ValueError(f"vader_tune={vader_tune!r} only applies to mpi=vader")
+        # None keeps the legacy launch line (_mpirun_command_template).
+        self._vader_tune = vader_tune
 
     def _generate_cmdline(self):
         workload_cmd = f"./{self._binary_name} {self._scale} {self._edgefactor}"
+        if self._mpi == "cmpi":
+            # hydra forwards the exported NBFS/SKIP_VALIDATION to every rank.
+            return (_graph500_env_exports(self._nbfs)
+                    + self._cmpi_mpiexec(workload_cmd))
+        if self._vader_tune is not None:
+            return (_graph500_env_exports(self._nbfs)
+                    + _vader_mpirun_command(self._num_processes, workload_cmd,
+                                            self._vader_tune,
+                                            self._pmix_mca_prefix()))
         return (
             _graph500_env_exports(self._nbfs)
             + _mpirun_command_template.format(
@@ -1446,6 +1669,8 @@ class MPIGraph500Wrapper(FSMPIWorkloadWrapper):
             "scale": self._scale,
             "edgefactor": self._edgefactor,
             "nbfs": self._nbfs,
+            **({"vader-tune": self._vader_tune} if self._vader_tune else {}),
+            **self._mpi_id_dict(),
         }
 
 
@@ -2107,6 +2332,15 @@ class MPIOSUWrapper(FSMPIWorkloadWrapper):
         "/home/gem5/workloads/osu-micro-benchmarks-8.0b2/"
         "install/libexec/osu-micro-benchmarks/mpi"
     )
+    # Same OSU tree rebuilt against cMPI (--mpi cmpi).
+    _OSU_CMPI_DIR = (
+        "/home/gem5/workloads/osu-micro-benchmarks-8.0b2-cmpi/"
+        "install/libexec/osu-micro-benchmarks/mpi"
+    )
+    # one-sided = osu_put_latency/osu_get_latency/... These get only the
+    # whole-benchmark roi_begin_/roi_end_ from mpi_exec_main.c, not the
+    # per-size roi_measure_* dumps pt2pt has.
+    _CATEGORIES = ("pt2pt", "collective", "one-sided")
     # NOTE: the work_end bypass is DISABLED (flag absent -> defaults False).
     # It was only to flush OSU's board.terminal output; the per-size stats-dump
     # markers (roi_measure_begin_/end_) now capture latency DURING the size loop
@@ -2154,12 +2388,22 @@ class MPIOSUWrapper(FSMPIWorkloadWrapper):
 
     def __init__(self, benchmark: str, iterations: int = 1000,
                  num_processes: int = 2, max_bytes: int = 0, warmup: int = 0,
-                 vader_tune: str = "default", category: str = "pt2pt"):
-        if category not in ("pt2pt", "collective"):
-            raise ValueError(f"category must be pt2pt/collective, got {category!r}")
+                 vader_tune: str = "default", category: str = "pt2pt",
+                 mpi: str = "vader", cmpi_cell_size: int = 0,
+                 cmpi_dax_size: Optional[str] = None):
+        if category not in self._CATEGORIES:
+            raise ValueError(
+                f"category must be one of {self._CATEGORIES}, got {category!r}"
+            )
+        if mpi not in _MPI_CHOICES:
+            raise ValueError(f"mpi must be one of {_MPI_CHOICES}, got {mpi!r}")
+        if mpi != "vader" and vader_tune != "default":
+            raise ValueError(f"vader_tune={vader_tune!r} only applies to mpi=vader")
         self._category = category
-        super().__init__(f"{self._OSU_MPI_DIR}/{category}", benchmark,
-                         num_processes)
+        osu_dir = self._OSU_CMPI_DIR if mpi == "cmpi" else self._OSU_MPI_DIR
+        super().__init__(f"{osu_dir}/{category}", benchmark, num_processes,
+                         mpi=mpi, cmpi_cell_size=cmpi_cell_size,
+                         cmpi_dax_size=cmpi_dax_size)
         self._num_processes = num_processes
         self._benchmark = benchmark
         self._iterations = iterations
@@ -2188,10 +2432,12 @@ class MPIOSUWrapper(FSMPIWorkloadWrapper):
             choices=list(MPIOSUWrapper._VADER_TUNE_MCA),
         )
         parser.add_argument("--category", type=str, default="pt2pt",
-                            choices=["pt2pt", "collective"])
+                            choices=list(MPIOSUWrapper._CATEGORIES))
+        _add_mpi_args(parser)
         p = parser.parse_args(args)
         return [p.benchmark, p.iterations, p.num_processes,
-                p.max_bytes, p.warmup, p.vader_tune, p.category]
+                p.max_bytes, p.warmup, p.vader_tune, p.category,
+                p.mpi, p.cmpi_cell_size, p.cmpi_dax_size]
 
     def _generate_cmdline(self):
         # Use the colon form ":MAX" (cap max, keep default min), NOT the bare
@@ -2206,6 +2452,8 @@ class MPIOSUWrapper(FSMPIWorkloadWrapper):
             f"./{self._binary_name} -i {self._iterations}"
             f"{warmup_arg}{size_arg}"
         )
+        if self._mpi == "cmpi":
+            return self._cmpi_mpiexec(workload_cmd)
         return (
             self._pmix_mca_prefix() +
             f'mpirun -np {self._num_processes} --allow-run-as-root --noprefix '
@@ -2228,6 +2476,7 @@ class MPIOSUWrapper(FSMPIWorkloadWrapper):
             "num-processes": self._num_processes,
             "iterations": self._iterations,
             "vader-tune": self._vader_tune,
+            **self._mpi_id_dict(),
         }
 
 

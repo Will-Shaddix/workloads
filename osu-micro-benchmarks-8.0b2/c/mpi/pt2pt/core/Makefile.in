@@ -111,6 +111,7 @@ am__libomb_pt2pt_runtime_la_SOURCES_DIST =  \
 	$(srcdir)/omb_pt2pt_iterations.c \
 	$(srcdir)/omb_pt2pt_execution.c $(srcdir)/omb_pt2pt_multi.c \
 	$(srcdir)/omb_bw_fan_util.c \
+	$(srcdir)/../../../../../annotate/annotate.c \
 	$(top_srcdir)/c/util/omb_general_util.c \
 	$(top_srcdir)/c/util/omb_general_util.h \
 	$(top_srcdir)/c/util/omb_color.c \
@@ -141,7 +142,7 @@ am__objects_3 = $(top_builddir)/c/util/omb_general_util.lo \
 am_libomb_pt2pt_runtime_la_OBJECTS = omb_pt2pt_buffers.lo \
 	omb_pt2pt_core.lo omb_pt2pt_iterations.lo \
 	omb_pt2pt_execution.lo omb_pt2pt_multi.lo omb_bw_fan_util.lo \
-	$(am__objects_3)
+	../../../../../annotate/annotate.lo $(am__objects_3)
 libomb_pt2pt_runtime_la_OBJECTS =  \
 	$(am_libomb_pt2pt_runtime_la_OBJECTS)
 AM_V_P = $(am__v_P_@AM_V@)
@@ -168,6 +169,7 @@ am__depfiles_remade = $(top_builddir)/c/util/$(DEPDIR)/kernel.Plo \
 	$(top_builddir)/c/util/$(DEPDIR)/osu_util_papi.Plo \
 	$(top_builddir)/c/util/$(DEPDIR)/osu_util_sycl.Plo \
 	$(top_builddir)/c/util/$(DEPDIR)/osu_util_validation.Plo \
+	../../../../../annotate/$(DEPDIR)/annotate.Plo \
 	./$(DEPDIR)/omb_bw_fan_util.Plo \
 	./$(DEPDIR)/omb_pt2pt_buffers.Plo \
 	./$(DEPDIR)/omb_pt2pt_core.Plo \
@@ -374,6 +376,12 @@ top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 AM_CPPFLAGS = -I$(abs_top_srcdir)/c/util -I$(abs_top_builddir)/c/util \
 	$(am__append_3)
+ROI_DIR = $(abs_top_srcdir)/../annotate
+@OPENACC_TRUE@AM_CFLAGS = -acc -ta=tesla:nordc
+AM_CFLAGS = -DGEM5FS -I$(ROI_DIR)/include -I$(ROI_DIR)/gem5/include
+@EMBEDDED_BUILD_TRUE@AM_LDFLAGS = $(am__append_4) \
+@EMBEDDED_BUILD_TRUE@	$(top_builddir)/../lib/lib@MPILIBNAME@.la
+AM_LDFLAGS = -L$(ROI_DIR)/gem5/lib/arm -lm5 $(am__append_4)
 NVCFLAGS = -cuda -maxrregcount 32 -ccbin $(CXX) $(NVCCFLAGS)
 SUFFIXES = .cu .cpp
 UTILITIES = $(top_srcdir)/c/util/omb_general_util.c \
@@ -393,9 +401,6 @@ UTILITIES = $(top_srcdir)/c/util/omb_general_util.c \
 @CUDA_KERNELS_TRUE@CLEANFILES = $(top_srcdir)/c/util/kernel.cpp
 @BUILD_USE_PGI_TRUE@@CUDA_KERNELS_TRUE@AM_CXXFLAGS = --nvcchost --no_preincludes
 @OPENACC_TRUE@AM_CXXFLAGS = -acc -ta=tesla:nordc
-@EMBEDDED_BUILD_TRUE@AM_LDFLAGS = $(am__append_4) \
-@EMBEDDED_BUILD_TRUE@	$(top_builddir)/../lib/lib@MPILIBNAME@.la
-@OPENACC_TRUE@AM_CFLAGS = -acc -ta=tesla:nordc
 noinst_LTLIBRARIES = libomb_pt2pt_runtime.la
 libomb_pt2pt_runtime_la_SOURCES = \
   $(srcdir)/omb_pt2pt_buffers.c \
@@ -404,10 +409,11 @@ libomb_pt2pt_runtime_la_SOURCES = \
   $(srcdir)/omb_pt2pt_execution.c \
   $(srcdir)/omb_pt2pt_multi.c \
   $(srcdir)/omb_bw_fan_util.c \
+  $(srcdir)/../../../../../annotate/annotate.c \
   $(UTILITIES)
 
 libomb_pt2pt_runtime_la_LINK = $(LIBTOOL) --mode=link $(CCLD) -o $@ \
-  $(libomb_pt2pt_runtime_la_OBJECTS) $(libomb_pt2pt_runtime_la_LDFLAGS)
+  $(libomb_pt2pt_runtime_la_OBJECTS) $(AM_LDFLAGS) $(libomb_pt2pt_runtime_la_LDFLAGS)
 
 all: all-am
 
@@ -454,6 +460,15 @@ clean-noinstLTLIBRARIES:
 	  echo rm -f $${locs}; \
 	  rm -f $${locs}; \
 	}
+../../../../../annotate/$(am__dirstamp):
+	@$(MKDIR_P) ../../../../../annotate
+	@: > ../../../../../annotate/$(am__dirstamp)
+../../../../../annotate/$(DEPDIR)/$(am__dirstamp):
+	@$(MKDIR_P) ../../../../../annotate/$(DEPDIR)
+	@: > ../../../../../annotate/$(DEPDIR)/$(am__dirstamp)
+../../../../../annotate/annotate.lo:  \
+	../../../../../annotate/$(am__dirstamp) \
+	../../../../../annotate/$(DEPDIR)/$(am__dirstamp)
 $(top_builddir)/c/util/$(am__dirstamp):
 	@$(MKDIR_P) $(top_builddir)/c/util
 	@: > $(top_builddir)/c/util/$(am__dirstamp)
@@ -495,6 +510,8 @@ mostlyclean-compile:
 	-rm -f *.$(OBJEXT)
 	-rm -f $(top_builddir)/c/util/*.$(OBJEXT)
 	-rm -f $(top_builddir)/c/util/*.lo
+	-rm -f ../../../../../annotate/*.$(OBJEXT)
+	-rm -f ../../../../../annotate/*.lo
 
 distclean-compile:
 	-rm -f *.tab.c
@@ -508,6 +525,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/c/util/$(DEPDIR)/osu_util_papi.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/c/util/$(DEPDIR)/osu_util_sycl.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/c/util/$(DEPDIR)/osu_util_validation.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@../../../../../annotate/$(DEPDIR)/annotate.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/omb_bw_fan_util.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/omb_pt2pt_buffers.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/omb_pt2pt_core.Plo@am__quote@ # am--include-marker
@@ -575,6 +593,7 @@ mostlyclean-libtool:
 clean-libtool:
 	-rm -rf $(top_builddir)/c/util/.libs $(top_builddir)/c/util/_libs
 	-rm -rf .libs _libs
+	-rm -rf ../../../../../annotate/.libs ../../../../../annotate/_libs
 
 ID: $(am__tagged_files)
 	$(am__define_uniq_tagged_files); mkid -fID $$unique
@@ -691,6 +710,8 @@ clean-generic:
 distclean-generic:
 	-test -z "$(CONFIG_CLEAN_FILES)" || rm -f $(CONFIG_CLEAN_FILES)
 	-test . = "$(srcdir)" || test -z "$(CONFIG_CLEAN_VPATH_FILES)" || rm -f $(CONFIG_CLEAN_VPATH_FILES)
+	-rm -f ../../../../../annotate/$(DEPDIR)/$(am__dirstamp)
+	-rm -f ../../../../../annotate/$(am__dirstamp)
 	-test -z "$(top_builddir)/c/util/$(DEPDIR)/$(am__dirstamp)" || rm -f $(top_builddir)/c/util/$(DEPDIR)/$(am__dirstamp)
 	-test -z "$(top_builddir)/c/util/$(am__dirstamp)" || rm -f $(top_builddir)/c/util/$(am__dirstamp)
 
@@ -712,6 +733,7 @@ distclean: distclean-am
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_papi.Plo
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_sycl.Plo
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_validation.Plo
+	-rm -f ../../../../../annotate/$(DEPDIR)/annotate.Plo
 	-rm -f ./$(DEPDIR)/omb_bw_fan_util.Plo
 	-rm -f ./$(DEPDIR)/omb_pt2pt_buffers.Plo
 	-rm -f ./$(DEPDIR)/omb_pt2pt_core.Plo
@@ -772,6 +794,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_papi.Plo
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_sycl.Plo
 	-rm -f $(top_builddir)/c/util/$(DEPDIR)/osu_util_validation.Plo
+	-rm -f ../../../../../annotate/$(DEPDIR)/annotate.Plo
 	-rm -f ./$(DEPDIR)/omb_bw_fan_util.Plo
 	-rm -f ./$(DEPDIR)/omb_pt2pt_buffers.Plo
 	-rm -f ./$(DEPDIR)/omb_pt2pt_core.Plo

@@ -10,6 +10,7 @@
 
 #include "omb_coll_env.h"
 #include "omb_coll_buffers.h"
+#include "../../../../../annotate/include/annotate.h"
 
 static void run_validation_warmups(omb_env_t *ctx, int iteration)
 {
@@ -22,7 +23,7 @@ static void run_validation_warmups(omb_env_t *ctx, int iteration)
 }
 
 static void run_iterations_core(omb_env_t *ctx, omb_env_fn body_fn,
-                                omb_env_fn sum_fn)
+                                omb_env_fn sum_fn, int emit_roi)
 {
     double latency_us = 0;
     RUN->elapsed_sec = RUN->compute_time_total_sec = RUN->test_total_sec =
@@ -34,6 +35,17 @@ static void run_iterations_core(omb_env_t *ctx, omb_env_fn body_fn,
             /* pause dynamic tuning so it does not impact performance */
             OMB_PAUSE_DYNAMIC_TUNING;
             omb_papi_start(&(BENCH->papi_eventset));
+            /* Warmup done -> open the gem5 measurement window for this size,
+             * matching pt2pt (omb_pt2pt_iterations.c): reset gem5's stat
+             * accumulators (incl. simSeconds) so the dump captures ONLY the
+             * measured iterations. Rank 0 only (simSeconds is global). emit_roi
+             * lets the nonblocking path mark just its primary latency loop, so
+             * there is exactly ONE dump per message size. */
+            if (emit_roi && !ctx->rank) {
+                fprintf(stderr, "[roi_measure] BEGIN size=%zu iters=%zu\n",
+                        (size_t)RUN->msg_bytes, (size_t)options.iterations);
+                roi_measure_begin_();
+            }
         }
 
         RUN->root_rank = omb_get_root_rank(i, ctx->numprocs);
@@ -65,6 +77,14 @@ static void run_iterations_core(omb_env_t *ctx, omb_env_fn body_fn,
             }
         }
     }
+
+    /* Measured loop done -> dump one gem5 stats snapshot for this message
+     * size (simSeconds in it = time of the measured iterations). Rank 0 only. */
+    if (emit_roi && !ctx->rank) {
+        roi_measure_end_();
+        fprintf(stderr, "[roi_measure] END   size=%zu\n",
+                (size_t)RUN->msg_bytes);
+    }
 }
 
 static void accumulate_elapsed_time(omb_env_t *ctx)
@@ -86,7 +106,7 @@ static void run_blocking_for_msg_size(omb_env_t *ctx)
     }
 
     /* Do the benchmarking */
-    run_iterations_core(ctx, BENCH->latency_step, accumulate_elapsed_time);
+    run_iterations_core(ctx, BENCH->latency_step, accumulate_elapsed_time, 1);
 
     omb_papi_stop_and_print(&(BENCH->papi_eventset), RUN->msg_bytes);
 
@@ -133,7 +153,9 @@ static void run_nonblocking_for_msg_size(omb_env_t *ctx)
 {
     int errors_temp;
 
-    run_iterations_core(ctx, BENCH->latency_step, accumulate_elapsed_time);
+    /* emit_roi=1: the primary latency loop is the one that gets the per-size
+     * gem5 dump (one per message size, like pt2pt). */
+    run_iterations_core(ctx, BENCH->latency_step, accumulate_elapsed_time, 1);
 
     omb_papi_stop_and_print(&(BENCH->papi_eventset), RUN->msg_bytes);
     if (options.validate) {
@@ -148,7 +170,9 @@ static void run_nonblocking_for_msg_size(omb_env_t *ctx)
 
     MPI_CHECK(MPI_Barrier(ctx->comm));
 
-    run_iterations_core(ctx, BENCH->overlap_step, accumulate_nonblocking_times);
+    /* emit_roi=0: the overlap loop must NOT emit its own dump, or nonblocking
+     * benchmarks would get two dumps per size. */
+    run_iterations_core(ctx, BENCH->overlap_step, accumulate_nonblocking_times, 0);
 
     if (options.validate) {
         MPI_CHECK(MPI_Allreduce(&(RUN->local_errors), &errors_temp, 1, MPI_INT,

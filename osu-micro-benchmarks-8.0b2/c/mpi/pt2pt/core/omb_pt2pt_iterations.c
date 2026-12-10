@@ -119,6 +119,23 @@ static inline void default_iterations_loop(omb_env_t *ctx)
     for (size_t i = 0; i < options.iterations + options.skip; i++) {
         if (i == options.skip) {
             omb_papi_start(&(BENCH->papi_eventset));
+            /* Warmup done -> start the gem5 measurement window. Reset gem5's
+             * stat accumulators (incl. simSeconds) here so the dump below
+             * captures ONLY the measured iterations -- MPI init, connection
+             * setup, first-touch, and warmup are all excluded. Rank 0 only:
+             * simSeconds is global, so one caller is enough (two would
+             * double-reset). This is the gem5-clock analogue of OSU's
+             * t_start = MPI_Wtime() at the same i == skip boundary. */
+            if (!ctx->rank) {
+                /* stderr is unbuffered -> shows in board.terminal live, so you
+                 * can confirm the markers fire (one BEGIN/END pair per size).
+                 * The gem5 m5_dump_stats does NOT surface to the Python
+                 * fs_workload_wrapper handler, so this guest-side print is the
+                 * only way to see the markers hit. */
+                fprintf(stderr, "[roi_measure] BEGIN size=%zu iters=%zu\n",
+                        (size_t)RUN->msg_bytes, (size_t)options.iterations);
+                roi_measure_begin_();
+            }
         }
 
         if (options.validate) {
@@ -135,6 +152,15 @@ static inline void default_iterations_loop(omb_env_t *ctx)
             omb_touch_managed(ctx);
             omb_update_validation_errors(ctx, i);
         }
+    }
+
+    /* Measured loop done -> dump one gem5 stats snapshot for this message
+     * size. simSeconds in it = time of the measured iterations; compute
+     * one-way latency = simSeconds / (2 * options.iterations). Rank 0 only. */
+    if (!ctx->rank) {
+        roi_measure_end_();
+        fprintf(stderr, "[roi_measure] END   size=%zu\n",
+                (size_t)RUN->msg_bytes);
     }
 }
 

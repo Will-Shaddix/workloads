@@ -27,7 +27,13 @@ int main(int argc, char *argv[])
     omb_env_init(&ctx, &argc, &argv, OMB_OWNS_RESOURCES);
     annotate_init_();
     roi_begin_();
-    annotate_synchronize_(0);
+    /* roi_begin_() -> m5_work_begin -> the gem5 exit handler increments its
+     * mss_flag from 0 to 1 and setMSSFlag(1). mssFlag is serialized (system.cc)
+     * and read back as 1 on restore, so annotate_synchronize_ MUST wait for 1,
+     * not 0 -- matching NPB (LU ssor.f90 / IS is.c use annotate_synchronize_(1)
+     * for their first ROI). With 0 the spin `while (mssFlag != 0)` never exits
+     * on restore (mssFlag is 1), hanging before the benchmark ever runs. */
+    annotate_synchronize_(1);
     rc = OMB_ENTRY_SYM(&ctx);
     roi_end_();
     omb_mpi_finalize(ctx.omb_init);
