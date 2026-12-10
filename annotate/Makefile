@@ -1,54 +1,85 @@
+# ==== Toolchain / Target ====
+TRIPLE ?= aarch64-linux-gnu
+CC      = $(TRIPLE)-gcc
+AR      = $(TRIPLE)-ar
 
-CC=gcc
+# ==== Sysroot ====
+HOST_ARCH := $(shell uname -m)
+ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(strip $(SYSROOT)),)
+  ifneq ($(HOST_ARCH),aarch64)
+    $(error "Error: SYSROOT is not defined and host architecture is $(HOST_ARCH). Cross-compilation requires SYSROOT to be set")
+  endif
+endif
+endif
 
-all: papi gem5se gem5fs native
 
-papi: make_dir libannotate.papi.a libannotate.papi.so annotate.papi
-gem5se: make_dir libannotate.gem5se.a libannotate.gem5se.so annotate.gem5se
-gem5fs:make_dir libannotate.gem5fs.a libannotate.gem5fs.so annotate.gem5fs
-native: make_dir libannotate.native.a libannotate.native.so annotate.native
+ifneq ($(strip $(SYSROOT)),)
+  SYSROOT_CFLAGS := --sysroot=$(SYSROOT)
+  SYSROOT_INC := -I$(SYSROOT)/usr/local/include
+else
+  SYSROOT_INC := -I/usr/local/include
+endif
 
-make_dir:
-	mkdir -p lib
+# ==== Flags ====
+CFLAGS := -Wall -O2 -fPIC $(SYSROOT_CFLAGS) $(SYSROOT_INC)
 
-libannotate.papi.a: annotate.c
-	$(CC) -c $< -o lib/$@ -DPAPI --static -Ipapi/install/include
+# ==== Directories ====
+LIB_DIR     := lib
+PAPI_INC    := papi/install/include
+INC_DIR     := include
 
-libannotate.gem5se.a: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5SE --static -Igem5/include
+# ==== Source ====
+SRC := annotate.c
 
-libannotate.gem5fs.a: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5FS --static -Igem5/include
+# ============================================================================
+# Targets
+# ============================================================================
 
-libannotate.native.a: annotate.c
-	$(CC) -c $< -o lib/$@ --static
+.PHONY: all gem5se gem5fs papi native clean
 
-libannotate.papi.so: annotate.c
-	$(CC) -c $< -o lib/$@ -DPAPI -Ipapi/install/include
+all: gem5se gem5fs papi native
 
-libannotate.gem5se.so: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5SE -Igem5/include
+# ---- gem5 SE mode ----
+gem5se: $(LIB_DIR)/libannotate.gem5se.a $(LIB_DIR)/libannotate.gem5se.so
 
-libannotate.gem5fs.so: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5FS -Igem5/include
+$(LIB_DIR)/libannotate.gem5se.a: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DGEM5SE -c $< -o $@
 
-libannotate.native.so: annotate.c
-	$(CC) -c $< -o lib/$@
+$(LIB_DIR)/libannotate.gem5se.so: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DGEM5SE -shared -o $@ $<
 
-annotate.papi: annotate.c
-	$(CC) -c $< -o lib/$@ -DPAPI -Ipapi/install/include
+# ---- gem5 FS mode ----
+gem5fs: $(LIB_DIR)/libannotate.gem5fs.a $(LIB_DIR)/libannotate.gem5fs.so
 
-annotate.gem5se: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5SE -Igem5/include
+$(LIB_DIR)/libannotate.gem5fs.a: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DGEM5FS -c $< -o $@
 
-annotate.gem5fs: annotate.c
-	$(CC) -c $< -o lib/$@ -DGEM5FS -Igem5/include
+$(LIB_DIR)/libannotate.gem5fs.so: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DGEM5FS -shared -o $@ $<
 
-annotate.native: annotate.c
-	$(CC) -c $< -o lib/$@
+# ---- PAPI ----
+papi: $(LIB_DIR)/libannotate.papi.a $(LIB_DIR)/libannotate.papi.so
 
+$(LIB_DIR)/libannotate.papi.a: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DPAPI -I$(PAPI_INC) -c $< -o $@
+
+$(LIB_DIR)/libannotate.papi.so: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -DPAPI -I$(PAPI_INC) -shared -o $@ $<
+
+# ---- Native (no instrumentation) ----
+native: $(LIB_DIR)/libannotate.native.a $(LIB_DIR)/libannotate.native.so
+
+$(LIB_DIR)/libannotate.native.a: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIB_DIR)/libannotate.native.so: $(SRC) | $(LIB_DIR)
+	$(CC) $(CFLAGS) -shared -o $@ $<
+
+# ---- Directory ----
+$(LIB_DIR):
+	mkdir -p $(LIB_DIR)
+
+# ---- Clean ----
 clean:
-	rm -f lib/libannotate.papi.a lib/libannotate.papi.so lib/annotate.papi
-	rm -f lib/libannotate.gem5se.a lib/libannotate.gem5se.so lib/annotate.gem5se
-	rm -f lib/libannotate.gem5fs.a lib/libannotate.gem5fs.so lib/annotate.gem5fs
-	rm -f lib/libannotate.native.a lib/libannotate.native.so lib/annotate.native
+	rm -f $(LIB_DIR)/libannotate.*.a $(LIB_DIR)/libannotate.*.so

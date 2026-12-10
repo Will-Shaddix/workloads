@@ -3,7 +3,13 @@
 # Copyright (c) 2024 The Regents of the University of California.
 # SPDX-License-Identifier: BSD 3-Clause
 
+# Stop on the first failing build, so packer reports it instead of
+# producing an image with missing binaries.
+set -e
+
 cd $HOME
+
+NPROC=$(nproc)
 
 cd workloads
 
@@ -21,7 +27,7 @@ find . \( -name '*.o' -o -name '*.lo' -o -name '*.a' -o -name '*.la' \
 find . -depth -type d \( -name '.libs' -o -name '.deps' \) -exec rm -rf {} +
 rm -rf build-output
 
-make distclean
+make distclean >/dev/null 2>&1 || true
 ./autogen.pl
 # CXLBUF_SW_DEBUG=1 compiles the cxlbuf BTL's software debug prints (per-message
 # send/recv trace + pool/MPSC init info) into the image -- use for mechanism /
@@ -33,36 +39,32 @@ make distclean
 CFLAGS="-O3 -DNDEBUG -DCXLBUF_SW_DEBUG=${CXLBUF_SW_DEBUG}" \
 CXXFLAGS="-O3 -DNDEBUG -DCXLBUF_SW_DEBUG=${CXLBUF_SW_DEBUG}"
 
-make -j $(nproc)
+make -j "$NPROC"
 make install
 cd ..
 
 
-cd annotate/
+pushd annotate/
 make clean
-make gem5fs
-cd ..
+make -j "$NPROC" gem5fs
+popd
 
-cd mpi_bench
-make gem5
-cd ..
-
-cd NPB3.4-OMP
+pushd NPB3.4-OMP
 ./build_npb_gem5.sh
-cd ..
+popd
 
-cd NPB3.4-MPI
+pushd NPB3.4-MPI
 ./build_npb_gem5.sh
-cd ..
+popd
 
 echo "building mmap_override"
 
-cd mmap_override
+pushd mmap_override
 make all
-cd ..
+popd
 
 # make osu benchmarks
-cd osu-micro-benchmarks-8.0b2
+pushd osu-micro-benchmarks-8.0b2
 
 # FRESH BUILD (same reasoning as the ompi build above): the packer provisioner
 # uploads this whole tree from the x86 host, so any local native-test build
@@ -90,18 +92,12 @@ mkdir -p "$INSTALL_DIR"
 
 ./autogen.sh
 ./configure CC="$MPICC_PATH" CXX="$MPICXX_PATH" --prefix="$INSTALL_DIR"
-make -j$(nproc)
+make -j "$NPROC"
 make install
 
-# This script has no set -e, so a failed OSU `make install` (e.g. a collective
-# link error) sails on and ships an incomplete OSU (pt2pt only). That happened
-# on July-24: the collective binaries failed to link ("undefined reference to
-# roi_begin_") because collective/core did not compile annotate.c -- fixed in
-# c/mpi/collective/core/Makefile.am. Fail loudly if the pt2pt AND collective
-# benchmarks we run are not all installed.
+# Fail loudly if the pt2pt, collective, and one-sided benchmarks we run are not
+# all installed.
 OSU_BIN="$INSTALL_DIR/libexec/osu-micro-benchmarks/mpi"
-# osu_put_latency: one-sided failed to link the same way (Oct-06) and, being the
-# last OSU SUBDIR, went missing silently.
 for _b in osu_latency osu_bw osu_allgather osu_ialltoall osu_put_latency; do
     # find (not a fixed path) so the check is agnostic to flat vs blocking/
     # non_blocking/ subdir layout under the install tree.
@@ -111,10 +107,10 @@ for _b in osu_latency osu_bw osu_allgather osu_ialltoall osu_put_latency; do
     fi
 done
 
-cd ..
+popd
 
 echo "building graph500"
-cd graph500-graph500-3.0.0/src
+pushd graph500-graph500-3.0.0/src
 # Build with the SYSTEM mpicc (like NPB and OSU), NOT the custom ompi. The
 # custom ompi's mpicc bakes RUNPATH=/home/gem5/workloads/ompi/build-output/lib
 # into the binary, which pins it to the custom libmpi at runtime. That forces
@@ -124,11 +120,7 @@ cd graph500-graph500-3.0.0/src
 # stack per run: unset -> system vader (baseline), set to the custom lib ->
 # custom cxlbuf (device readfile does this). Exactly how the NPB binary already
 # serves both sides.
-make MPICC="mpicc" -j$(nproc)
-# This script has no set -e, so a failed make sails on and packer ships an
-# image with NO graph500 binaries (this happened in the July-18 build: the
-# stock Makefile lacked -fcommon and every target died at link). Fail the
-# provision loudly instead of silently costing a full image cycle.
+make MPICC="mpicc" -j "$NPROC"
 if [ ! -x graph500_reference_bfs ]; then
     echo "FATAL: graph500_reference_bfs did not build -- aborting image build" >&2
     exit 1
@@ -139,16 +131,24 @@ if readelf -d graph500_reference_bfs | grep -q "build-output/lib"; then
     echo "FATAL: graph500 has a custom-ompi RUNPATH (baseline vader will crash)" >&2
     exit 1
 fi
-cd ../..
+popd
 
 echo "building hpcg"
-cd hpcg
-# ./configure <arch> just symlinks setup/Make.<arch>; safe to re-run. Build
-# with the SYSTEM mpicxx (NOT the custom ompi) for the same RUNPATH reason as
-# graph500 above -- so the vader baseline runs on system vader, and the device
-# picks custom cxlbuf via LD_LIBRARY_PATH.
-./configure Linux_MPI_gem5fs
-make CXX="mpicxx" -j$(nproc)
+pushd hpcg
+# In-source configure: its last step copies setup/Make.<arch> onto itself,
+# which fails with status 1 after the Makefile has been generated. Ignore
+# only that; real configure errors (missing arch/setup file) exit 127.
+# Build with the SYSTEM mpicxx (NOT the custom ompi) for the same RUNPATH
+# reason as graph500 above -- so the vader baseline runs on system vader, and
+# the device picks custom cxlbuf via LD_LIBRARY_PATH.
+./configure Linux_MPI_gem5fs || [ $? -eq 1 ]
+for kernel in SPMVM SYMGS WAXPBY MG CG; do
+    make clean arch=Linux_MPI_gem5fs
+    make -j "$NPROC" arch=Linux_MPI_gem5fs CXX="mpicxx" HPCG_KERNEL=$kernel
+    mv bin/xhpcg "bin/xhpcg_${kernel,,}_ref_gem5fs"
+done
+# Keep bin/xhpcg pointing at the CG reference binary for wrappers expecting ./xhpcg.
+ln -sf xhpcg_cg_ref_gem5fs bin/xhpcg
 if [ ! -x bin/xhpcg ]; then
     echo "FATAL: hpcg bin/xhpcg did not build -- aborting image build" >&2
     exit 1
@@ -157,7 +157,7 @@ if readelf -d bin/xhpcg | grep -q "build-output/lib"; then
     echo "FATAL: xhpcg has a custom-ompi RUNPATH (baseline vader will crash)" >&2
     exit 1
 fi
-cd ..
+popd
 
 # =====================================================================
 # cMPI (SC'25: MPICH 4.2.3 + CXL shared memory, ported to AArch64) as a third
@@ -213,7 +213,7 @@ if [ "$BUILD_CMPI" = "1" ]; then
         echo "FATAL: cMPI's MPL is not built with -O3 (MPICHLIB_CFLAGS lost) -- aborting image build" >&2
         exit 1
     fi
-    make -j"$(nproc)"
+    make -j "$NPROC"
     make install
     for _f in bin/mpicc bin/mpicxx bin/mpif90 bin/mpiexec lib/libmpi.so; do
         if [ ! -e "$CMPI_PREFIX/$_f" ]; then
@@ -246,7 +246,7 @@ if [ "$BUILD_CMPI" = "1" ]; then
     CMPI_OSU_INSTALL="$(pwd)/install"
     ./autogen.sh
     ./configure CC="$CMPI_PREFIX/bin/mpicc" CXX="$CMPI_PREFIX/bin/mpicxx" --prefix="$CMPI_OSU_INSTALL"
-    make -j"$(nproc)"
+    make -j "$NPROC"
     make install
     CMPI_OSU_BIN="$CMPI_OSU_INSTALL/libexec/osu-micro-benchmarks/mpi"
     for _b in osu_latency osu_bw osu_put_latency osu_get_latency osu_allgather; do
@@ -296,7 +296,7 @@ if [ "$BUILD_CMPI" = "1" ]; then
     cp -a graph500-graph500-3.0.0 graph500-graph500-3.0.0-cmpi
     cd graph500-graph500-3.0.0-cmpi/src
     make clean >/dev/null 2>&1 || true
-    make MPICC="$CMPI_PREFIX/bin/mpicc" -j"$(nproc)"
+    make MPICC="$CMPI_PREFIX/bin/mpicc" -j "$NPROC"
     if [ ! -x graph500_reference_bfs ]; then
         echo "FATAL: cMPI graph500_reference_bfs did not build -- aborting image build" >&2
         exit 1
@@ -311,62 +311,71 @@ else
     echo "BUILD_CMPI=0 -> skipping cMPI"
 fi
 
+# =====================================================================
+# Optional upstream reference benchmarks (Branson, UME, simple-vector-bench).
+# Off by default to keep image build time fast; set BUILD_EXTRA_BENCHMARKS=1
+# to build them alongside the MPI/HA-CXL benchmarks above.
+# =====================================================================
+BUILD_EXTRA_BENCHMARKS="${BUILD_EXTRA_BENCHMARKS:-0}"
+if [ "$BUILD_EXTRA_BENCHMARKS" = "1" ]; then
+    pushd branson
+    mkdir -p build
+    pushd build
+    cmake ../src -DCMAKE_BUILD_TYPE=Release -DANNOTATE_TOOL=gem5fs -DROI_TYPE=sync
+    make -j "$NPROC"
+    mv BRANSON BRANSON_ref
+    popd
+    popd
 
-# cd branson
-# mkdir build
-# cd build
-# cmake ../src -DCMAKE_BUILD_TYPE=Release -DCMAKE_ANNOTATE_TYPE=gem5fs
-# make
-# cd ../..
+    pushd UME
+    mkdir -p build
+    pushd build
+    cmake ../ -DCMAKE_BUILD_TYPE=Release -DUSE_CATCH2=off -DUSE_MPI=true -DANNOTATE_TOOL=gem5fs -DROI_TYPE=sync -DHOV=OFF
+    make -j "$NPROC"
+    mv src/ume_mpi_gradzatz src/ume_mpi_gradzatz_ref
+    mv src/ume_mpi_gradzatp src/ume_mpi_gradzatp_ref
+    mv src/ume_mpi_gradzatz_invert src/ume_mpi_gradzatz_invert_ref
+    mv src/ume_mpi_gradzatp_invert src/ume_mpi_gradzatp_invert_ref
+    mv src/ume_mpi_face_area src/ume_mpi_face_area_ref
+    popd
 
-# cd UME
-# mkdir build
-# cd build
-# cmake .. -DUSE_CATCH2=off -DUSE_MPI=true -DCMAKE_ANNOTATE_TYPE=gem5fs
-# make
-# cd ..
-# cd inputs
-# ./remake_partitioned_files.sh
-# tar -xJvf pipe_3d.tar.xz
-# rm pipe_3d.tar.xz
-# rm pipe_3d.tar.xz.part.000
-# rm pipe_3d.tar.xz.part.001
-# rm pipe_3d.tar.xz.part.002
-# mkdir blake
-# tar -xzvf ume1r.tar.gz -C blake
-# cd ../..
+    pushd inputs/blake
+    ./remake_partitioned_files.sh
+    ./delete_partitions.sh
+    ./extract_files.sh
+    ./delete_compressed_files.sh
+    popd
 
-# cd simple-vector-bench
+    pushd inputs/pipe_3d
+    ./remake_partitioned_files.sh
+    ./delete_partitions.sh
+    ./extract_files.sh
+    ./delete_compressed_files.sh
+    popd
 
-# cd gups
-# make gem5fs
-# make gem5fs EXTENSION=sve
-# cd ..
+    mpirun -np 8 ./build/src/scale_mesh inputs/pipe_3d/pipe_3d/pipe_3d_00001 2
+    mpirun -np 8 ./build/src/scale_mesh inputs/pipe_3d/pipe_3d/pipe_3d_00001 4
+    mpirun -np 1 ./build/src/scale_mesh inputs/blake/blake/blake 128
+    popd
 
-# cd permutating-gather
-# make gem5fs
-# make gem5fs EXTENSION=sve
-# cd ..
+    pushd simple-vector-bench
+    for _svb in gups permutating-gather permutating-scatter spatter; do
+        pushd "$_svb"
+        make -j "$NPROC" gem5fs
+        make -j "$NPROC" gem5fs EXTENSION=sve
+        popd
+    done
+    popd
 
-# cd permutating-scatter
-# make gem5fs
-# make gem5fs EXTENSION=sve
-# cd ..
+    pushd spatter-traces
+    ./remake_partitioned_files.sh
+    popd
 
-# cd spatter
-# make gem5fs
-# make gem5fs EXTENSION=sve
-# cd ..
-# cd ..
-# cd spatter-traces
-# ./remake_partitioned_files.sh
-# cd ..
-
-# cd simple-vector-bench/stream
-# make gem5fs
-# make gem5fs EXTENSION=sve
-# cd ..
-# cd ..
+    pushd simple-vector-bench/stream
+    make -j "$NPROC" gem5fs
+    make -j "$NPROC" gem5fs EXTENSION=sve
+    popd
+fi
 
 # =====================================================================
 # OSU single-OS artifact fix: bake per-host PRIVATE copies of the MPI stack +

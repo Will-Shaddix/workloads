@@ -3,8 +3,8 @@ AM_CPPFLAGS = \
     -I$(abs_top_builddir)/c/util
 
 ROI_DIR = $(abs_top_srcdir)/../annotate
-AM_CFLAGS = -DGEM5FS -I$(ROI_DIR)/include -I$(ROI_DIR)/gem5/include
-AM_LDFLAGS = -L$(ROI_DIR)/gem5/lib/arm -lm5
+AM_CFLAGS = -DGEM5FS -I$(ROI_DIR)/include -I/usr/local/include
+AM_LDFLAGS = -L/usr/local/lib -lm5
 
 NVCC = @NVCC@
 NVCFLAGS = -cuda -maxrregcount 32 -ccbin $(CXX) $(NVCCFLAGS)

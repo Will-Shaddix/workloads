@@ -4,27 +4,25 @@
 IMAGE_NAME=ms-u2204-kernel-modules-source-image
 CONTAINER_NAME=ms-u2204-kernel-modules-source-container
 
-# Check if the image exists
-# if ! docker image inspect "$IMAGE_NAME" > /dev/null 2>&1; then
-    echo "Docker image $IMAGE_NAME not found. Building the image..."
-
-    # Replace with the actual Docker build command
-    docker build --no-cache -t $IMAGE_NAME .
-
-    if [ $? -ne 0 ]; then
-        echo "Failed to build the Docker image."
-        exit 1
-    fi
-# else
-#     echo "Docker image $IMAGE_NAME exists."
-# fi
-
-# Check if the container already exists and stop/remove it if necessary
+# Clean up any existing container and image to prevent stale caches
 if docker ps -a --format '{{.Names}}' | grep -q "^$CONTAINER_NAME\$"; then
-    echo "Container $CONTAINER_NAME already exists. Removing it..."
+    echo "Removing existing container $CONTAINER_NAME..."
     docker rm -f $CONTAINER_NAME
 fi
 
+if docker image inspect "$IMAGE_NAME" > /dev/null 2>&1; then
+    echo "Removing existing image $IMAGE_NAME to prevent cache..."
+    docker rmi -f $IMAGE_NAME
+fi
+
+# Build the image from scratch (no cache; Dockerfile cross-compiles ARM64 via aarch64-linux-gnu-)
+echo "Building Docker image $IMAGE_NAME..."
+docker build --no-cache -t $IMAGE_NAME .
+
+if [ $? -ne 0 ]; then
+    echo "Failed to build the Docker image."
+    exit 1
+fi
 
 # Create and start the container
 echo "Creating and starting container $CONTAINER_NAME..."
@@ -36,8 +34,6 @@ mkdir -p files
 
 # Copy files from the container to the host
 docker cp $CONTAINER_NAME:/workspace/linux-5.15.0/vmlinux files/
-
-# docker cp $CONTAINER_NAME:/workspace/output/lib/modules/5.15.193 files/
 docker cp $CONTAINER_NAME:/workspace/output/lib/modules/. files/
 
 # Stop and remove the container after the copy operation

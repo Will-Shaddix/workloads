@@ -4,7 +4,7 @@
 # `column'" at link time and killed all four targets in the image build
 # (see packer.log). -fcommon restores the pre-gcc10 merge behavior.
 CFLAGS = -Drestrict=__restrict__ -fcommon -O3 -DGRAPH_GENERATOR_MPI -DREUSE_CSR_FOR_VALIDATION -I../aml -I../../annotate/include
-LDFLAGS = -lpthread -L../../annotate/lib -L../../annotate/gem5/lib -lannotate.gem5fs -lm5
+LDFLAGS = -lpthread -L../../annotate/lib -L/usr/local/lib -lannotate.gem5fs -lm5
 MPICC ?= mpicc
 
 all: graph500_reference_bfs_sssp graph500_reference_bfs graph500_custom_bfs graph500_custom_bfs_sssp

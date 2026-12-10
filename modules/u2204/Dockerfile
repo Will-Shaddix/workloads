@@ -2,24 +2,7 @@ FROM ubuntu:22.04
 
 ARG KREL=5.15.0-25-generic
 
-
-# Install necessary packages for kernel build
-# RUN apt update && apt install -y \
-#     build-essential \
-#     libncurses-dev \
-#     bison \
-#     flex \
-#     libssl-dev \
-#     libelf-dev \
-#     bc \
-#     wget \
-#     git \
-#     kmod \
-#     apt-src \
-#     vim \
-#     curl \
-#     file
-
+# Install necessary packages for ARM64 cross-compilation and DAX/PMEM kernel build
 RUN apt update && apt install -y \
     build-essential \
     libncurses-dev \
@@ -51,10 +34,7 @@ RUN apt update && apt install -y \
     xfsprogs \
     util-linux
 
-
-
 ENV CROSS_COMPILE=aarch64-linux-gnu-
-
 
 RUN sed -Ei 's/^# deb-src /deb-src /' /etc/apt/sources.list
 RUN apt update
@@ -65,7 +45,6 @@ RUN cd /workspace/linux-5.15.0 && \
     cd scripts && \
     chmod +x pahole-version.sh pahole-flags.sh && \
     cd .. && \
-    # make defconfig && \
     make ARCH=arm64 defconfig && \
     ./scripts/config --set-val CONFIG_NODES_SHIFT 6 && \
     # Enable PMEM/DAX/FS-DAX related options (built-in or modules) on top of defconfig.
@@ -74,13 +53,10 @@ RUN cd /workspace/linux-5.15.0 && \
     ./scripts/config --disable CONFIG_SECURITY_SELINUX_BOOTPARAM && \
     ./scripts/config --disable CONFIG_SECURITY_SELINUX_DEVELOP && \
     ./scripts/config --disable CONFIG_SECURITY_SELINUX_AVC_STATS && \
-
     # --- make vmlinux ET_EXEC instead of ET_DYN (PIE) ---
     ./scripts/config --disable CONFIG_ARM64_KERNEL_PIE || true; \
     ./scripts/config --disable CONFIG_RANDOMIZE_BASE   || true; \
-    # Sometimes PIE depends on relocatable; if you want to be aggressive:
     ./scripts/config --disable CONFIG_RELOCATABLE      || true; \
-
     ./scripts/config --enable CONFIG_DAX && \
     ./scripts/config --module CONFIG_DEV_DAX && \
     ./scripts/config --enable CONFIG_LIBNVDIMM && \
@@ -114,10 +90,7 @@ RUN cd /workspace/linux-5.15.0 && \
     make ARCH=arm64 -j 8 && \
     make INSTALL_MOD_PATH=/workspace/output modules_install
 
-
-
-
-RUN git clone https://github.com/nkrim/gem5.git --depth=1 --filter=blob:none --no-checkout --sparse --single-branch --branch=gem5-bridge && \
+RUN git clone https://github.com/gem5/gem5.git --depth=1 --filter=blob:none --no-checkout --sparse --single-branch --branch=stable && \
     cd gem5 && \
     git sparse-checkout add util/m5 && \
     git sparse-checkout add util/gem5_bridge && \
@@ -149,22 +122,5 @@ RUN KREL_BUILT="$(make -sC /workspace/linux-5.15.0 ARCH=arm64 kernelrelease)" &&
     depmod -b /workspace/output "${KREL_BUILT}" && \
     rm -rf /workspace/output/lib/modules/"${KREL_BUILT}"/build \
            /workspace/output/lib/modules/"${KREL_BUILT}"/source
-
-# # Build + install module for the running headers KREL into /workspace/output
-# RUN mkdir -p /workspace/output && \
-#     cd gem5/util/gem5_bridge && \
-#     make ARCH=arm64 -C /lib/modules/${KREL}/build M=$PWD modules && \
-#     make ARCH=arm64-C /lib/modules/${KREL}/build M=$PWD \
-#         INSTALL_MOD_PATH=/workspace/output INSTALL_MOD_DIR=gem5 modules_install && \
-#     depmod -b /workspace/output ${KREL} && \
-#     rm -rf /workspace/output/lib/modules/${KREL}/build \
-#            /workspace/output/lib/modules/${KREL}/source
-
-# RUN cd /workspace/output/lib/modules/5.15.193 && \
-#     rm -rf build source
-
-
-# RUN cd gem5/util/gem5_bridge && \
-#     make KMAKEDIR=/workspace/linux-5.15.0 INSTALL_MOD_PATH=/workspace/output build install
 
 CMD ["/bin/bash"]

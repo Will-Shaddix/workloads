@@ -3,16 +3,18 @@
 # Copyright (c) 2024 The Regents of the University of California.
 # SPDX-License-Identifier: BSD 3-Clause
 
+set -e
+
 echo "Post Installation Started."
 
 
 echo "Installing serial service for autologin after systemd."
-mkdir /etc/systemd/system/serial-getty@.service.d/
+mkdir -p /etc/systemd/system/serial-getty@.service.d/
 mv serial-getty@.service-override.conf /etc/systemd/system/serial-getty@.service.d/override.conf
 
 # Installing the packages in this script instead of the user-data
-# file dueing ubuntu autoinstall. The reason is that sometimes
-# the package install failes. This method is more reliable.
+# file during ubuntu autoinstall. The reason is that sometimes
+# the package install fails. This method is more reliable.
 
 echo "Installing packages required for gem5-bridge (m5) and libm5."
 apt-get update
@@ -27,7 +29,7 @@ echo "Adding after_boot.sh to the gem5 user's .bashrc."
 echo -e "\nif [ -z \"\$AFTER_BOOT_EXECUTED\" ]; then\n   export AFTER_BOOT_EXECUTED=1\n    /home/gem5/after_boot.sh\nfi\n" >> /home/gem5/.bashrc
 
 # Remove the motd
-rm /etc/update-motd.d/*
+rm -f /etc/update-motd.d/*
 
 # Build and install the gem5-bridge (m5) binary, library, and headers
 echo "Building and installing gem5-bridge (m5) and libm5."
@@ -45,15 +47,18 @@ if [ -z "$DISTRO_VERSION" ]; then
   exit 1
 fi
 
-
-# if [ "$DISTRO_VERSION" = "22.04" ]; then
-#     mv /home/gem5/5.15.167 /lib/modules/5.15.167
-#     depmod --quick -a 5.15.167
-#     update-initramfs -u -k 5.15.167
 if [ "$DISTRO_VERSION" = "22.04" ]; then
-    mv /home/gem5/5.15.199 /lib/modules/5.15.199
-    depmod --quick -a 5.15.199
-    update-initramfs -u -k 5.15.199
+    if [ -d /home/gem5/5.15.199 ]; then
+        KVER="5.15.199"
+    elif [ -d /home/gem5/5.15.167 ]; then
+        KVER="5.15.167"
+    else
+        echo "Error: No 5.15.* kernel module directory found in /home/gem5"
+        exit 1
+    fi
+    mv "/home/gem5/${KVER}" "/lib/modules/${KVER}"
+    depmod --quick -a "${KVER}"
+    update-initramfs -u -k "${KVER}"
 elif [ "$DISTRO_VERSION" = "24.04" ]; then
     mv /home/gem5/6.8.12 /lib/modules/6.8.12
     depmod --quick -a 6.8.12
@@ -64,7 +69,7 @@ else
 fi
 
 # Just get the files we need
-git clone https://github.com/nkrim/gem5.git --depth=1 --filter=blob:none --no-checkout --sparse --single-branch --branch=gem5-bridge
+git clone https://github.com/gem5/gem5.git --depth=1 --filter=blob:none --no-checkout --sparse --single-branch --branch=stable
 pushd gem5
 # Checkout just the files we need
 git sparse-checkout add util/m5
@@ -73,6 +78,7 @@ git sparse-checkout add include
 git checkout
 # Install the headers globally so that other benchmarks can use them
 cp -r include/gem5 /usr/local/include/
+cp util/m5/src/m5_mmap.h /usr/local/include/gem5/
 
 # Build the library and binary
 pushd util/m5
@@ -88,8 +94,8 @@ mv /usr/local/bin/m5 /usr/local/bin/gem5-bridge
 chmod 4755 /usr/local/bin/gem5-bridge
 chmod u+s /usr/local/bin/gem5-bridge
 
-#create a symbolic link to the gem5 binary for backward compatibility
-ln -s /usr/local/bin/gem5-bridge /usr/local/bin/m5
+# create a symbolic link to the gem5 binary for backward compatibility
+ln -sf /usr/local/bin/gem5-bridge /usr/local/bin/m5
 
 # delete the git repo for gem5
 rm -rf gem5

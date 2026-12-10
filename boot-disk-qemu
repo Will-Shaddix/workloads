@@ -1,27 +1,80 @@
 #!/bin/bash
 
-# qemu-system-aarch64 -m 16384 -smp 8 -cpu host -M virt -M gic-version=3 --enable-kvm -nographic \
-#   -drive if=pflash,file=files/flash0.img,format=raw \
-#   -drive if=none,file=arm-sgo-2204/disk-image,id=hd0,format=raw \
-#   -device virtio-blk-device,drive=hd0 \
-#   -netdev user,id=eth0,hostfwd=tcp::6666-:22 \
-#   -device virtio-net-device,netdev=eth0
+# Boot a disk image in QEMU to inspect or modify it.
+#
+# Any read-write boot changes the image (bash history, the systemd journal,
+# /var/log, ext4 mount counts and timestamps), and checkpoints hold a guest
+# whose filesystem must match the image they were taken on. So by default
+# every guest write goes to a temporary overlay (snapshot=on) that is
+# discarded when QEMU exits, leaving the image byte-identical.
+#
+# Usage:
+#   ./boot-disk-qemu <image-path|ref|hov> [--writable] [--share <host-dir>]
+#
+# Examples:
+#   ./boot-disk-qemu disk-images/arm-ubuntu-hacxl-cmpi-v4-2204/disk-image
+#   ./boot-disk-qemu ref --writable
+#   ./boot-disk-qemu disk-images/my-img-2204/disk-image --share ./qemu-pipe
+#
+# Inside the guest (when --share is used):
+#   sudo mkdir -p /mnt/shared
+#   sudo mount -t 9p -o trans=virtio hostshare /mnt/shared
+
+set -e
+
+target="${1:-}"
+if [[ -z "${target}" ]]; then
+  echo "Usage: $0 <image-path|ref|hov> [--writable] [--share <host-dir>]" >&2
+  exit 1
+fi
+shift
+
+if [[ "${target}" == "ref" || "${target}" == "hov" ]]; then
+  image="disk-images/arm-sift-${target}-2204/disk-image"
+else
+  image="${target}"
+fi
+
+if [[ ! -f "${image}" ]]; then
+  echo "Error: disk image not found: ${image}" >&2
+  exit 1
+fi
+
+snapshot="on"
+share_dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --writable)
+      snapshot="off"
+      echo "Booting ${image} with writes going to the image itself." >&2
+      shift
+      ;;
+    --share)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --share requires a directory argument" >&2
+        exit 1
+      fi
+      share_dir="$2"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1 (supported: --writable, --share <dir>)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+extra_args=()
+if [[ -n "${share_dir}" ]]; then
+  extra_args+=(
+    -virtfs "local,path=${share_dir},mount_tag=hostshare,security_model=passthrough,id=hostshare"
+  )
+fi
 
 qemu-system-aarch64 -m 16384 -smp 8 -cpu host -M virt -M gic-version=3 --enable-kvm -nographic \
--drive if=pflash,file=files/flash0.img,format=raw \
--drive if=none,file=arm-ubuntu-preload_MPI_OMP-2204/disk-image,id=hd0,format=raw \
--netdev user,id=net0 \
--device virtio-net-device,netdev=net0 \
--device virtio-blk-device,drive=hd0 \
--netdev user,id=eth0,hostfwd=tcp::7777-:22 \
--virtfs local,path=/home/wshaddix/Research/cxl_like_coherency/workloads/qemu-pipe,security_model=none,mount_tag=hostshare
-
-
-qemu-system-aarch64 \
-  -machine virt -cpu host -enable-kvm \
-  -m 4G -smp 4 \
-  -drive file=/home/wshaddix/Research/cxl_like_coherency/workloads/arm-ubuntu-dax-support-with-output-2204/disk-image,format=raw,if=virtio \
-  -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
-  -device virtio-net-pci,netdev=net0 \
-  -netdev user,id=net0 \
-  -nographic
+  -drive if=pflash,file=files/flash0.img,format=raw \
+  -drive if=none,file="${image}",id=hd0,format=raw,snapshot="${snapshot}" \
+  -device virtio-blk-device,drive=hd0 \
+  -netdev user,id=eth0,hostfwd=tcp::6666-:22 \
+  -device virtio-net-device,netdev=eth0 \
+  "${extra_args[@]}"

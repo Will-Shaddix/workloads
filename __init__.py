@@ -1,16 +1,33 @@
-from .se_workload_wrapper import sum_indirect
+from .se_workload_wrapper import (
+    test_load,
+    test_store,
+    dot_indirect,
+    dot_indirect_sve,
+    dot_indirect_hov,
+    reduce_indirect,
+    reduce_indirect_sve,
+    reduce_indirect_hov,
+)
 
 from .fs_workload_wrapper import (
+    WorkloadVariant,
     BootWrapper,
-    MPIBenchWrapper,
+    FSMPIWorkloadWrapper,
     HPCGWrapper,
     BransonWrapper,
     UMEWrapper,
     NPBWrapper,
     MPINPBWrapper,
+    MPINPBHardwareBufferWrapper,
+    MPIOSUHardwareBufferWrapper,
+    MPIOSUWrapper,
+    MPIGraph500Wrapper,
+    MPIGraph500HardwareBufferWrapper,
+    MPIHPCGHardwareBufferWrapper,
     GUPSWrapper,
     PermutatingGatherWrapper,
     PermutatingScatterWrapper,
     SpatterWrapper,
     StreamWrapper,
+    _mpirun_command_template,
 )

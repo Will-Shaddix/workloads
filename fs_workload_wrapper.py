@@ -1,11 +1,33 @@
+from .checkpoint_manifest import (
+    MANIFEST_NAME,
+    SNIPPET_NAME,
+    artifact_path,
+    read_manifest,
+    write_manifest,
+)
 from .workload_insights import process_snippet
 
 import argparse
+from enum import Enum
 import os
 import re
+import shutil
 
 from pathlib import Path
 from typing import Optional, Union
+
+
+class WorkloadVariant(Enum):
+    REF = "ref"
+    HOV = "hov"
+
+
+# Optional upstream SIFT disk-image defaults (used if a caller queries
+# FSWorkloadWrapper.get_disk_image_path()).
+DISK_IMAGES = {
+    WorkloadVariant.REF: "workloads/disk-images/arm-sift-ref-2204/disk-image",
+    WorkloadVariant.HOV: "workloads/disk-images/arm-sift-hov-2204/disk-image",
+}
 
 from m5 import options as m5_options
 from m5.simulate import checkpoint
@@ -251,6 +273,43 @@ class ExitEventHandlerWrapper:
         self._reacted_yet = restore_checkpoint and not switch_and_checkpoint
         self._take_checkpoint = take_checkpoint
         self._checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        # Optional callback(checkpoint_path, board) invoked after taking a
+        # checkpoint; set by FSWorkloadWrapper when write_checkpoint_manifest=True.
+        self._on_checkpoint = None
+
+    def get_state(self) -> dict:
+        """Handler state recorded in a checkpoint manifest so that restoring
+        it can continue from the same state."""
+        return {
+            "reacted_yet": self._reacted_yet,
+            "num_regions_skipped": self._num_regions_skipped,
+        }
+
+    def set_state(self, state: dict) -> None:
+        """Restore handler state recorded by get_state() at checkpoint time."""
+        if "reacted_yet" in state:
+            self._reacted_yet = state["reacted_yet"]
+        if "num_regions_skipped" in state:
+            self._num_regions_skipped = state["num_regions_skipped"]
+
+    def _after_checkpoint(self, board: AbstractBoard) -> None:
+        """Copy sidecar files into the checkpoint directory and invoke the
+        optional checkpoint-manifest callback if enabled."""
+        inform(
+            "Copying process_info.txt from m5.outdir "
+            "to checkpoint path if it exists."
+        )
+        copy_file("process_info.txt", get_outdir(), self._checkpoint_path)
+        # WILLADDED
+        # Core MPI Library
+        copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
+        # Open Run-Time Environment
+        copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
+        # Open Portability Abstraction Layer
+        copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
+        # DEDDALLIW
+        if self._on_checkpoint is not None:
+            self._on_checkpoint(self._checkpoint_path, board)
 
     def _validate_options(self, board: AbstractBoard):
         if self._take_checkpoint:
@@ -325,28 +384,10 @@ class ExitEventHandlerWrapper:
             reset_stats()
             inform("Reset sim stats.")
             if self._take_checkpoint:
+                self._reacted_yet = True
                 take_checkpoint(self._checkpoint_path)
                 inform(f"Took a checkpoint in {self._checkpoint_path}.")
-                inform(
-                    "Copying process_info.txt from m5.outdir "
-                    "to checkpoint path if it exists."
-                )
-                copy_file(
-                    "process_info.txt",
-                    get_outdir(),
-                    self._checkpoint_path,
-                )
-                # WILLADDED
-                # Core MPI Library
-                copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
-
-                # Open Run-Time Environment
-                copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
-
-                # Open Portability Abstraction Layer
-                copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
-                # DEDDALLIW
-                self._reacted_yet = True
+                self._after_checkpoint(board)
                 inform(
                     "Set `_reacted_yet` to True although "
                     "it's probably not going to be used."
@@ -416,6 +457,16 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
         # TEMPORARY (OSU): when True, do NOT stop the sim at the final work_end
         # (roi_end). See handle_work_end. Only the OSU wrappers set this.
         self._continue_after_work_end = continue_after_work_end
+
+    def get_state(self) -> dict:
+        state = super().get_state()
+        state["mss_flag"] = self._mss_flag
+        return state
+
+    def set_state(self, state: dict) -> None:
+        super().set_state(state)
+        if "mss_flag" in state:
+            self._mss_flag = state["mss_flag"]
 
     def _get_exit_event_handler(self, board: AbstractBoard):
         def handle_exit():
@@ -491,20 +542,13 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                         if can_switch:
                             processor.switch()
                             inform("Switched to the detailed processor.")
+                        self._reacted_yet = True
                         if self._take_checkpoint:
                             take_checkpoint(self._checkpoint_path)
                             inform(
                                 f"Took a checkpoint in {self._checkpoint_path}."
                             )
-                            copy_file(
-                                "process_info.txt",
-                                get_outdir(),
-                                self._checkpoint_path,
-                            )
-                            copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
-                            copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
-                            copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
-                        self._reacted_yet = True
+                            self._after_checkpoint(board)
                         self._mss_flag += 1
                         board.setMSSFlag(self._mss_flag)
                         yield (
@@ -515,31 +559,12 @@ class MPIExitEventHandlerWrapper(ExitEventHandlerWrapper):
                     elif self._take_checkpoint:
                         self._mss_flag += 1
                         board.setMSSFlag(self._mss_flag)
+                        self._reacted_yet = True
                         take_checkpoint(self._checkpoint_path)
                         inform(
                             f"Took a checkpoint in {self._checkpoint_path}."
                         )
-                        inform(
-                            "Copying process_info.txt from m5.outdir "
-                            "to checkpoint path if it exists."
-                        )
-                        copy_file(
-                            "process_info.txt",
-                            get_outdir(),
-                            self._checkpoint_path,
-                        )
-                        # WILLADDED
-                        # Core MPI Library
-                        copy_file("libmpi.so.40.30.2", get_outdir(), self._checkpoint_path)
-
-                        # Open Run-Time Environment
-                        copy_file("libopen-rte.so.40.30.2", get_outdir(), self._checkpoint_path)
-
-                        # Open Portability Abstraction Layer
-                        copy_file("libopen-pal.so.40.30.2", get_outdir(), self._checkpoint_path)
-                        # DEDDALLIW
-
-                        self._reacted_yet = True
+                        self._after_checkpoint(board)
                         inform(
                             "Set `_reacted_yet` to True although "
                             "it's probably not going to be used."
@@ -644,7 +669,7 @@ class FSWorkloadWrapper:
         self,
         cwd: str,
         binary_name: str,
-        num_processes,
+        num_processes: int = 1,
         num_regions_to_skip: int = 0,
     ):
         self._cwd = cwd
@@ -707,7 +732,8 @@ class FSWorkloadWrapper:
             "# Exporting PID_DUMP_PATH.\n"
             f"export PID_DUMP_PATH={self._cwd}/pids\n\n"
             "# Running the command to launch workload.\n"
-            f"{self._generate_cmdline()} &\n\n"
+            f"{self._generate_cmdline()} &\n"
+            "WL_PID=$!\n\n"
             f"# Storing process mmap to host.\n"
             "# Waiting for the PID_DUMP_PATH to be created.\n"
             "while true; do\n"
@@ -733,9 +759,16 @@ class FSWorkloadWrapper:
             "gem5-bridge --addr=0x10010000 writefile process_info.txt\n\n"
             "# Writing 1 to the mmap_done.txt file to indicate that mmap is done.\n"
             "echo 1 > $MMAP_DONE_PATH\n"
-            "# Waiting for the workload to finish.\n"
+            "# Waiting for the workload to finish (wait on its PID so that\n"
+            "# its exit code is returned; a bare `wait` always returns 0).\n"
             'echo "End of script"\n'
-            "wait\n"
+            "wait $WL_PID\n"
+            "ret=$?\n"
+            'echo "Workload finished with exit code $ret"\n'
+            "if [ $ret -ne 0 ]; then\n"
+            '\techo "Workload failed! Checking dmesg..."\n'
+            '\techo "12345" | sudo -S dmesg | tail -n 50\n'
+            "fi\n"
         )
 
     def _generate_pool_setup(self):
@@ -796,6 +829,7 @@ class FSWorkloadWrapper:
         restore_checkpoint: bool,
         checkpoint_path: Optional[Union[str, Path]],
         switch_and_checkpoint: bool = False,
+        write_checkpoint_manifest: bool = False,
     ):
         self._create_exit_event_handler(
             sample_stats,
@@ -807,10 +841,169 @@ class FSWorkloadWrapper:
         )
         if self._exit_handler is None:
             raise RuntimeError("Failed to create an exit event handler.")
+        if write_checkpoint_manifest:
+            self._exit_handler._on_checkpoint = self._write_checkpoint_manifest
         return self._exit_handler.get_exit_event_handler(board)
 
-    def add_workload_insights(self, board: AbstractBoard) -> None:
-        pass
+    def _write_checkpoint_manifest(
+        self, checkpoint_path: Path, board: AbstractBoard
+    ) -> None:
+        """Opt-in: write a checkpoint_manifest.json next to m5.cpt.
+
+        Board-specific getters from upstream SIFT gem5 (get_kernel_path,
+        get_disk_image_path, get_bootloader_path, get_checkpoint_path,
+        getMSSFlag, is_kvm_core) are probed defensively so this remains safe
+        even before those methods are ported to the local gem5 tree.
+        """
+        def _call_opt(obj, name, default=None):
+            fn = getattr(obj, name, None)
+            return fn() if callable(fn) else default
+
+        restored_from = _call_opt(board, "get_checkpoint_path")
+        mss_flag = _call_opt(
+            board,
+            "getMSSFlag",
+            getattr(self._exit_handler, "_mss_flag", None),
+        )
+        cores = board.get_processor().get_cores()
+        kvm = any(
+            getattr(core, "is_kvm_core", lambda: False)() for core in cores
+        )
+        memory_size = _call_opt(board.get_memory(), "get_size")
+
+        manifest = write_manifest(
+            checkpoint_path,
+            artifacts={
+                "kernel": _call_opt(board, "get_kernel_path"),
+                "disk_image": _call_opt(board, "get_disk_image_path"),
+                "bootloader": _call_opt(board, "get_bootloader_path"),
+            },
+            workload=self.generate_id_dict(),
+            variant=self.get_variant().value,
+            kvm=kvm,
+            memory_size=memory_size,
+            mss_flag=mss_flag,
+            restored_from=(
+                None
+                if restored_from is None
+                else str(Path(restored_from).resolve())
+            ),
+            **self.checkpoint_state(),
+        )
+        inform(f"Wrote {manifest}.")
+
+    def read_checkpoint_manifest(self, checkpoint_path: Path) -> dict:
+        """Read and validate checkpoint_manifest.json against this workload."""
+        manifest = read_manifest(checkpoint_path)
+        if manifest.get("workload", {}).get("name") == "boot":
+            expected = {"variant": self.get_variant().value}
+        else:
+            expected = {"workload": self.generate_id_dict()}
+        for key, value in expected.items():
+            if manifest.get(key) != value:
+                raise ValueError(
+                    f"{checkpoint_path} was taken with {key}={manifest.get(key)}, "
+                    f"but this workload has {key}={value}."
+                )
+        return manifest
+
+    def restore_checkpoint_manifest(
+        self,
+        manifest: dict,
+        board: AbstractBoard,
+        checkpoint_path: Optional[Union[str, Path]] = None,
+    ) -> None:
+        """Opt-in: restore exit-handler state, MSS flag, and any saved
+        insights snippet from a checkpoint manifest."""
+        if self._exit_handler is not None and "exit_handler" in manifest:
+            self._exit_handler.set_state(manifest["exit_handler"])
+
+        mss_flag = manifest.get("mss_flag")
+        if mss_flag is not None:
+            set_mss = getattr(board, "set_mss_flag", None) or getattr(
+                board, "setMSSFlag", None
+            )
+            if callable(set_mss):
+                set_mss(mss_flag)
+
+        if checkpoint_path is None:
+            get_ckpt = getattr(board, "get_checkpoint_path", None)
+            if callable(get_ckpt):
+                checkpoint_path = get_ckpt()
+
+        if checkpoint_path is not None:
+            ckpt_dir = Path(checkpoint_path)
+            for name in (MANIFEST_NAME, SNIPPET_NAME, "process_info.txt"):
+                if (ckpt_dir / name).exists():
+                    shutil.copy(
+                        ckpt_dir / name, get_outdir() / f"checkpoint_{name}"
+                    )
+            if (ckpt_dir / SNIPPET_NAME).exists():
+                self.add_workload_insights(
+                    board, (ckpt_dir / SNIPPET_NAME).read_text()
+                )
+                inform(f"Registered the insights in {SNIPPET_NAME}.")
+
+    def add_workload_insights(
+        self, board: AbstractBoard, snippet: Optional[str] = None
+    ) -> None:
+        """Register `snippet` (see workload_insights.py) with the board's
+        processor if supported; a no-op when `snippet` is None."""
+        if snippet is None:
+            return
+        processor = board.get_processor()
+        if not hasattr(processor, "add_function_info"):
+            warn(
+                "Processor does not support add_function_info; "
+                "skipping workload insights registration."
+            )
+            return
+        access_sites, indirect_chains = process_snippet(snippet)
+        for func_name, info in access_sites.items():
+            processor.add_function_info(
+                func_name,
+                info["ret"],
+                [site.label() for site in info["access_sites"]],
+                [site.pc() for site in info["access_sites"]],
+            )
+        for indirect_chain in indirect_chains:
+            name = (
+                f"{indirect_chain[-1].label()}[{indirect_chain[0].label()}]"
+                f"{indirect_chain[-1].label_version()}"
+            )
+            processor.add_indirect_chain(
+                name, [inst.pc() for inst in indirect_chain]
+            )
+            for inst in indirect_chain:
+                if inst.has_override():
+                    processor.add_reg_index_override(inst.override())
+
+    def needs_hov_mem(self) -> bool:
+        return False
+
+    def get_variant(self) -> WorkloadVariant:
+        """The variant of this workload; ref-only workloads are ref."""
+        return getattr(self, "_variant", WorkloadVariant.REF)
+
+    def get_disk_image_path(self) -> Path:
+        """Default upstream disk image path for this workload's variant."""
+        return Path(DISK_IMAGES[self.get_variant()])
+
+    @staticmethod
+    def checkpoint_artifact_path(manifest: dict, role: str) -> Path:
+        """Validated path of a checkpoint artifact recorded in `manifest`."""
+        return artifact_path(manifest, role)
+
+    def checkpoint_state(self) -> dict:
+        """State stored in the checkpoint manifest and restored on resume."""
+        return {
+            "num_regions_to_skip": self._num_regions_to_skip,
+            "exit_handler": (
+                self._exit_handler.get_state()
+                if self._exit_handler is not None
+                else {}
+            ),
+        }
 
 
 class FSMPIWorkloadWrapper(FSWorkloadWrapper):
@@ -929,32 +1122,38 @@ class FSMPIWorkloadWrapper(FSWorkloadWrapper):
 
 class BootWrapper(FSWorkloadWrapper):
     class BootExitEventHandlerWrapper(ExitEventHandlerWrapper):
-        def __init__(self):
+        def __init__(
+            self,
+            take_checkpoint: bool = False,
+            checkpoint_path: Optional[Union[str, Path]] = None,
+        ):
             super().__init__(
                 sample_stats=False,
                 sample_period="none",
-                take_checkpoint=False,
+                take_checkpoint=take_checkpoint,
                 restore_checkpoint=False,
                 num_regions_to_skip=0,
-                checkpoint_path=None,
+                checkpoint_path=checkpoint_path,
             )
 
         def _get_exit_event_handler(self, board):
             def handle_exit():
-                num_exits_received = 0
-                while True:
-                    inform("Received an exit.")
-                    num_exits_received += 1
-                    if num_exits_received == 1:
-                        inform("It's from gem5_init.sh.")
-                        inform("Continuing simulation past gem5_init.sh.")
-                    elif num_exits_received == 2:
-                        inform("It's from after_boot.sh.")
-                        inform("Continuing simulation past after_boot.sh.")
-                    else:
-                        warn("Received an unexpected exit.")
-                        yield SimStep.STOP
+                inform("Received an exit.")
+                inform("It's from gem5_init.sh.")
+                inform("Continuing simulation past gem5_init.sh.")
+                yield SimStep.REMAINING_TIME
+                inform("Received an exit.")
+                inform("It's from after_boot.sh.")
+                if self._take_checkpoint:
+                    inform("Taking a checkpoint")
+                    take_checkpoint(self._checkpoint_path)
+                    self._after_checkpoint(board)
+                    yield SimStep.STOP
+                else:
+                    inform("Continuing simulation past after_boot.sh.")
                     yield SimStep.REMAINING_TIME
+                warn("Received an unexpected exit.")
+                yield SimStep.STOP
 
             return {
                 ExitEvent.EXIT: handle_exit(),
@@ -962,11 +1161,20 @@ class BootWrapper(FSWorkloadWrapper):
 
     @staticmethod
     def parse_args(args):
-        inform("BootCommandWrapper does not accept any arguments.")
-        return []
+        parser = argparse.ArgumentParser()
+        parser.add_argument(
+            "--variant",
+            type=str,
+            required=False,
+            default="ref",
+            choices=[variant.value for variant in WorkloadVariant],
+        )
+        parsed_args = parser.parse_args(args)
+        return [WorkloadVariant(parsed_args.variant)]
 
-    def __init__(self):
+    def __init__(self, variant: WorkloadVariant = WorkloadVariant.REF):
         super().__init__("/home/gem5", "", 1)
+        self._variant = variant
 
     def generate_cmdline(self):
         return (
@@ -991,13 +1199,22 @@ class BootWrapper(FSWorkloadWrapper):
         switch_and_checkpoint=False,
     ):
         inform(
-            "BootCommandWrapper ignores all of `sample_stats`, "
-            "`sample_period`, `take_checkpoint`, `checkpoint_path`."
+            "BootCommandWrapper ignores `sample_stats` and `sample_period`."
         )
-        self._exit_handler = BootWrapper.BootExitEventHandlerWrapper()
+        self._exit_handler = BootWrapper.BootExitEventHandlerWrapper(
+            take_checkpoint=take_checkpoint,
+            checkpoint_path=checkpoint_path,
+        )
 
     def generate_id_dict(self):
         return {"name": "boot"}
+
+    def needs_hov_mem(self) -> bool:
+        return self._variant == WorkloadVariant.HOV
+
+    @staticmethod
+    def id_string_for(variant: WorkloadVariant) -> str:
+        return f"NAME.boot-VARIANT.{variant.value}" 
 
 
 class MPIBenchWrapper(FSMPIWorkloadWrapper):
@@ -1088,10 +1305,14 @@ ret b17c
         self,
         num_processes: int,
         input_name: str,
+        variant: WorkloadVariant = WorkloadVariant.REF,
     ):
         super().__init__(
-            "/home/gem5/workloads/branson/build", "BRANSON", num_processes
+            "/home/gem5/workloads/branson/build",
+            f"BRANSON_{variant.value}",
+            num_processes,
         )
+        self._variant = variant
         self._input_name = BransonWrapper._input_translator[input_name]
         self._input_path = (
             f"{BransonWrapper._base_input_path}/{self._input_name}"
@@ -1197,6 +1418,10 @@ ret 21eec
         parser.add_argument("--dim-y", type=int, required=True)
         parser.add_argument("--dim-z", type=int, required=True)
         parser.add_argument("--seconds", type=int, required=True)
+        parser.add_argument("--kernel", type=str, default=None)
+        parser.add_argument(
+            "--variant", type=str, default="ref", choices=["ref", "hov"]
+        )
 
         parsed_args = parser.parse_args(args)
         return [
@@ -1205,6 +1430,8 @@ ret 21eec
             parsed_args.dim_y,
             parsed_args.dim_z,
             parsed_args.seconds,
+            parsed_args.kernel,
+            WorkloadVariant(parsed_args.variant),
         ]
 
     def __init__(
@@ -1214,14 +1441,23 @@ ret 21eec
         dim_y: int,
         dim_z: int,
         seconds: int,
+        kernel: Optional[str] = None,
+        variant: WorkloadVariant = WorkloadVariant.REF,
     ):
+        binary_name = (
+            f"xhpcg_{kernel.lower()}_{variant.value}_gem5fs"
+            if kernel is not None
+            else "xhpcg"
+        )
         super().__init__(
-            "/home/gem5/workloads/hpcg/bin", "xhpcg", num_processes
+            "/home/gem5/workloads/hpcg/bin", binary_name, num_processes
         )
         self._x = dim_x
         self._y = dim_y
         self._z = dim_z
         self._secs = seconds
+        self._kernel = kernel
+        self._variant = variant
 
     def _generate_cmdline(self):
         # See _hpcg_workload_cmd for why CLI args replace hpcg.dat and the
@@ -1234,7 +1470,7 @@ ret 21eec
         )
 
     def generate_id_dict(self):
-        return {
+        d = {
             "name": "hpcg",
             "num-processes": self._num_processes,
             "dim-x": self._x,
@@ -1242,6 +1478,13 @@ ret 21eec
             "dim-z": self._z,
             "set-time": self._secs,
         }
+        if self._kernel is not None:
+            d["kernel"] = self._kernel
+            d["variant"] = self._variant.value
+        return d
+
+    def needs_hov_mem(self) -> bool:
+        return self._variant == WorkloadVariant.HOV
 
 
 class UMEWrapper(FSMPIWorkloadWrapper):
@@ -1370,17 +1613,20 @@ ret c134
         self,
         input_name: str,
         region: str,
+        variant: WorkloadVariant = WorkloadVariant.REF,
     ):
         input_file, num_processes = UMEWrapper._input_translator[input_name]
+        binary_name = f"ume_mpi_{region}_{variant.value}"
         super().__init__(
             "/home/gem5/workloads/UME/build/src",
-            "ume_mpi",
+            binary_name,
             num_processes,
-            UMEWrapper._region_translator[region],
+            0,
         )
         self._input_name = input_name
         self._input_file = input_file
         self._region_name = region
+        self._variant = variant
         self._access_sites, self._indirect_chains = process_snippet(
             UMEWrapper.snippet_translator[region]
         )

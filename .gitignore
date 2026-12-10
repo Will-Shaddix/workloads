@@ -7,3 +7,11 @@ __pycache__
 modules/*/files
 */disk-image
 modules/old
+
+boot-ckpts/
+checkpoints/
+additional-checkpoints/
+disk-images/
+/packer
+# verify-benchmark-compile.sh output
+compilation_logs/
